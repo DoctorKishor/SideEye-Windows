@@ -35,13 +35,15 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, RegisterClassW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOP, MINMAXINFO,
-    SIZE_MINIMIZED, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, KillTimer,
+    LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, SIZE_MINIMIZED,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::camera::CameraStatus;
@@ -55,6 +57,7 @@ const DEFAULT_LOGICAL_WIDTH: f32 = 360.0;
 const DEFAULT_LOGICAL_HEIGHT: f32 = 640.0;
 const MIN_LOGICAL_WIDTH: f32 = 340.0;
 const MIN_LOGICAL_HEIGHT: f32 = 520.0;
+const RESIZE_TIMER_ID: usize = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaceAuthTag {
@@ -102,6 +105,19 @@ pub struct PopoverActions {
     pub quit: bool,
 }
 
+#[derive(Clone)]
+struct RenderSnapshot {
+    settings: Settings,
+    output: ShieldOutput,
+    faces: Vec<DetectedFace>,
+    auth_tags: Vec<FaceAuthTag>,
+    enrolled_faces: Vec<EnrolledFace>,
+    enrollment: EnrollmentProgress,
+    enroll_notice: Option<String>,
+    camera_status: CameraStatus,
+    auth_locked: bool,
+}
+
 #[derive(Default)]
 struct SharedInput {
     events: Vec<Event>,
@@ -109,6 +125,9 @@ struct SharedInput {
     resized: Option<(u32, u32)>,
     minimized: bool,
     closed_requested: bool,
+    resizing_modal: bool,
+    client_cursor: egui::CursorIcon,
+    live_redraw_ptr: Option<*mut PopoverWindow>,
 }
 
 pub struct PopoverWindow {
@@ -128,13 +147,16 @@ pub struct PopoverWindow {
     current_logical_width: f32,
     current_logical_height: f32,
     recording_hotkey: Option<HotkeySlot>,
+    cached_snapshot: Option<RenderSnapshot>,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
 }
 
 impl Drop for PopoverWindow {
     fn drop(&mut self) {
+        self.shared.borrow_mut().live_redraw_ptr = None;
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), RESIZE_TIMER_ID);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -175,6 +197,7 @@ impl PopoverWindow {
             current_logical_width: DEFAULT_LOGICAL_WIDTH,
             current_logical_height: DEFAULT_LOGICAL_HEIGHT,
             recording_hotkey: None,
+            cached_snapshot: None,
             camera_tex: None,
             mirrored_buf: Vec::new(),
         })
@@ -183,8 +206,10 @@ impl PopoverWindow {
     /// Synchronizes Win32 close (`X` -> hide to tray) and resize events.
     /// Returns `Some(false)` if hotkey recording was aborted because the window closed.
     pub fn sync_window_state(&mut self) -> Option<bool> {
+        let self_ptr = self as *mut PopoverWindow;
         let (closed, resized) = {
             let mut s = self.shared.borrow_mut();
+            s.live_redraw_ptr = Some(self_ptr);
             let closed = s.closed_requested;
             s.closed_requested = false;
             (closed, s.resized.take())
@@ -234,7 +259,9 @@ impl PopoverWindow {
         }
         self.sync_client_size();
 
+        let self_ptr = self as *mut PopoverWindow;
         let mut s = self.shared.borrow_mut();
+        s.live_redraw_ptr = Some(self_ptr);
         s.closed_requested = false;
         s.minimized = false;
         s.events.clear();
@@ -459,6 +486,17 @@ impl PopoverWindow {
 
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
         let prev_recording = self.recording_hotkey;
+        self.cached_snapshot = Some(RenderSnapshot {
+            settings: settings.clone(),
+            output: *output,
+            faces: faces.to_vec(),
+            auth_tags: auth_tags.to_vec(),
+            enrolled_faces: enrolled_faces.to_vec(),
+            enrollment: enrollment.clone(),
+            enroll_notice: enroll_notice.map(str::to_string),
+            camera_status: camera_status.clone(),
+            auth_locked,
+        });
         let inner_w = (self.current_logical_width - 28.0).max(260.0);
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
@@ -501,6 +539,13 @@ impl PopoverWindow {
             actions.hotkey_recording_active = Some(false);
         }
 
+        self.shared.borrow_mut().client_cursor = full_output.platform_output.cursor_icon;
+        self.present_egui_output(full_output);
+
+        actions
+    }
+
+    fn present_egui_output(&mut self, full_output: egui::FullOutput) {
         let (mut renderer_output, _, _) = split_output(full_output);
         renderer_output.pixels_per_point = self.dpi_scale;
 
@@ -517,8 +562,65 @@ impl PopoverWindow {
                 let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             }
         }
+    }
 
-        actions
+    /// Re-renders the last cached UI snapshot during Win32 modal `WM_ENTERSIZEMOVE` resizing
+    /// so the window stretches smoothly at 60 fps without freezing until mouse release.
+    fn render_cached_snapshot(&mut self) {
+        if !self.is_visible() {
+            return;
+        }
+        let Some(mut snap) = self.cached_snapshot.clone() else {
+            return;
+        };
+        let mut recording = self.recording_hotkey;
+        let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
+        let inner_w = (self.current_logical_width - 28.0).max(260.0);
+
+        self.egui_ctx.set_pixels_per_point(self.dpi_scale);
+        let mut raw_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(self.current_logical_width, self.current_logical_height),
+            )),
+            time: Some(self.start_instant.elapsed().as_secs_f64()),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.dpi_scale);
+
+        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(28, 28, 30))
+                        .inner_margin(egui::Margin::same(14)),
+                )
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        let _ = draw_popover_ui(
+                            ui,
+                            &mut snap.settings,
+                            &snap.output,
+                            &snap.faces,
+                            &snap.auth_tags,
+                            &mut snap.enrolled_faces,
+                            &snap.enrollment,
+                            snap.enroll_notice.as_deref(),
+                            &snap.camera_status,
+                            snap.auth_locked,
+                            cam_tex_id,
+                            &mut recording,
+                        );
+                    });
+                });
+        });
+
+        self.present_egui_output(full_output);
     }
 }
 
@@ -1424,6 +1526,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         let wc = WNDCLASSW {
             lpfnWndProc: Some(popover_wndproc),
             hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -1507,6 +1610,48 @@ unsafe extern "system" fn popover_wndproc(
     };
 
     match msg {
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as u32;
+            if hit == HTCLIENT {
+                let icon = state.shared.borrow().client_cursor;
+                if let Ok(hc) = LoadCursorW(None, egui_cursor_to_win32_id(icon)) {
+                    SetCursor(Some(hc));
+                }
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_ENTERSIZEMOVE => {
+            state.shared.borrow_mut().resizing_modal = true;
+            SetTimer(Some(hwnd), RESIZE_TIMER_ID, 16, None);
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            let _ = KillTimer(Some(hwnd), RESIZE_TIMER_ID);
+            state.shared.borrow_mut().resizing_modal = false;
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == RESIZE_TIMER_ID {
+                let (resizing, ptr_opt, pending_size) = {
+                    let mut s = state.shared.borrow_mut();
+                    (s.resizing_modal, s.live_redraw_ptr, s.resized.take())
+                };
+                if resizing {
+                    if let Some(pop_ptr) = ptr_opt {
+                        let pop = &mut *pop_ptr;
+                        if let Some((pw, ph)) = pending_size {
+                            pop.resize_swapchain(pw, ph);
+                        }
+                        pop.render_cached_snapshot();
+                    }
+                }
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
             mmi.ptMinTrackSize.x = (MIN_LOGICAL_WIDTH * dpi_scale).round() as i32;
@@ -1514,16 +1659,31 @@ unsafe extern "system" fn popover_wndproc(
             LRESULT(0)
         }
         WM_SIZE => {
-            let mut s = state.shared.borrow_mut();
-            if wparam.0 == SIZE_MINIMIZED as usize {
-                s.minimized = true;
-            } else {
-                s.minimized = false;
-                let w = (lparam.0 & 0xFFFF) as u32;
-                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if w > 0 && h > 0 {
-                    s.resized = Some((w, h));
+            let (modal_redraw_ptr, w, h) = {
+                let mut s = state.shared.borrow_mut();
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    s.minimized = true;
+                    (None, 0, 0)
+                } else {
+                    s.minimized = false;
+                    let w = (lparam.0 & 0xFFFF) as u32;
+                    let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                    if w > 0 && h > 0 {
+                        if s.resizing_modal && s.live_redraw_ptr.is_some() {
+                            (s.live_redraw_ptr, w, h)
+                        } else {
+                            s.resized = Some((w, h));
+                            (None, w, h)
+                        }
+                    } else {
+                        (None, 0, 0)
+                    }
                 }
+            };
+            if let Some(pop_ptr) = modal_redraw_ptr {
+                let pop = &mut *pop_ptr;
+                pop.resize_swapchain(w, h);
+                pop.render_cached_snapshot();
             }
             LRESULT(0)
         }
@@ -1628,6 +1788,20 @@ unsafe extern "system" fn popover_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn egui_cursor_to_win32_id(icon: egui::CursorIcon) -> PCWSTR {
+    match icon {
+        egui::CursorIcon::PointingHand => IDC_HAND,
+        egui::CursorIcon::Text => IDC_IBEAM,
+        egui::CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+        egui::CursorIcon::ResizeVertical => IDC_SIZENS,
+        egui::CursorIcon::ResizeNeSw => IDC_SIZENESW,
+        egui::CursorIcon::ResizeNwSe => IDC_SIZENWSE,
+        egui::CursorIcon::Grab | egui::CursorIcon::Grabbing | egui::CursorIcon::Move => IDC_SIZEALL,
+        egui::CursorIcon::NotAllowed | egui::CursorIcon::NoDrop => IDC_NO,
+        _ => IDC_ARROW,
     }
 }
 
@@ -2038,5 +2212,44 @@ mod tests {
         assert!(!esc_actions.hotkeys_changed);
         assert_eq!(esc_actions.hotkey_recording_active, Some(false));
         assert_eq!(settings.hotkey_pause.label, "Ctrl+Alt+S");
+    }
+
+    #[test]
+    fn live_resize_snapshot_and_cursor_mapping() {
+        assert_eq!(
+            egui_cursor_to_win32_id(egui::CursorIcon::Default),
+            IDC_ARROW
+        );
+        assert_ne!(
+            egui_cursor_to_win32_id(egui::CursorIcon::PointingHand),
+            IDC_ARROW
+        );
+        assert_ne!(egui_cursor_to_win32_id(egui::CursorIcon::Text), IDC_ARROW);
+
+        let mut pop = PopoverWindow::new(Instant::now()).expect("popover init");
+        pop.show();
+        let mut settings = Settings::default();
+        let mut enrolled = Vec::new();
+        let output = ShieldOutput::CLEAR;
+        let _ = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            None,
+            &CameraStatus::Active,
+            false,
+        );
+        assert!(pop.cached_snapshot.is_some());
+
+        // Simulate a modal WM_SIZE resize redraw without exiting PeekMessage loop.
+        let new_w = (440.0 * pop.dpi_scale).round() as u32;
+        let new_h = (680.0 * pop.dpi_scale).round() as u32;
+        pop.resize_swapchain(new_w, new_h);
+        pop.render_cached_snapshot();
+        assert_eq!(pop.current_phys_size, (new_w, new_h));
+        assert!(pop.rtv.is_some());
     }
 }

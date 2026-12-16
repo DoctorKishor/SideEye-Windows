@@ -6,6 +6,8 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/DoctorKishor/SideEye-Windows"
+description = "Lightweight native Windows 11 webcam privacy screen inspired by SideEye."
 
 [profile.release]
 lto = true

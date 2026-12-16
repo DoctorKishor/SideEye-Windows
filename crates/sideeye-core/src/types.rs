@@ -70,6 +70,8 @@ pub struct ShieldConfig {
     pub intruder_enabled: bool,
     /// Smallest extra face area fraction that counts as an intruder.
     pub intruder_min_area: f64,
+    /// Maximum |yaw| and |pitch| (degrees) for a secondary face to count as looking at the screen.
+    pub intruder_max_gaze_deg: f64,
     /// Continuous presence required before confirming an intruder (seconds).
     pub intruder_confirm: f64,
     /// Hold time after the intruder was last seen (seconds).
@@ -102,6 +104,7 @@ impl Default for ShieldConfig {
             absent_delay: 0.4,
             intruder_enabled: true,
             intruder_min_area: 0.003,
+            intruder_max_gaze_deg: 32.0,
             intruder_confirm: 0.2,
             intruder_hold: 1.5,
             calibration_window: 1.0,
@@ -199,6 +202,7 @@ mod tests {
         assert_eq!(c.sweep_axis_deadband, 8.0);
         assert_eq!(c.absent_delay, 0.4);
         assert_eq!(c.intruder_min_area, 0.003);
+        assert_eq!(c.intruder_max_gaze_deg, 32.0);
         assert_eq!(c.intruder_confirm, 0.2);
         assert_eq!(c.intruder_hold, 1.5);
         assert_eq!(c.calibration_window, 1.0);

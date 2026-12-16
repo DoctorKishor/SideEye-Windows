@@ -31,21 +31,27 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DPICHANGED, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::camera::CameraStatus;
 use crate::detector::DetectedFace;
-use crate::settings::{EnrolledFace, Settings};
+use crate::settings::{
+    EnrolledFace, HotkeyBinding, Settings, MOD_FLAG_ALT, MOD_FLAG_CTRL, MOD_FLAG_SHIFT,
+    MOD_FLAG_WIN,
+};
 
 const LOGICAL_WIDTH: f32 = 320.0;
 const BASE_LOGICAL_HEIGHT: f32 = 594.0;
+const MAX_LOGICAL_HEIGHT: f32 = 760.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaceAuthTag {
@@ -62,6 +68,19 @@ pub struct EnrollmentProgress {
     pub target: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    Recenter,
+    Pause,
+    Unlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawKeyPress {
+    vk: u32,
+    modifiers: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct PopoverActions {
     pub settings_changed: bool,
@@ -73,6 +92,9 @@ pub struct PopoverActions {
     pub remove_face_id: Option<u64>,
     pub clear_all_faces: bool,
     pub faces_renamed: bool,
+    pub hotkey_recording_active: Option<bool>,
+    pub hotkeys_changed: bool,
+    pub reset_defaults: bool,
     pub recenter: bool,
     pub quit: bool,
 }
@@ -80,6 +102,7 @@ pub struct PopoverActions {
 #[derive(Default)]
 struct SharedInput {
     events: Vec<Event>,
+    raw_keys: Vec<RawKeyPress>,
     deactivated: bool,
 }
 
@@ -98,6 +121,8 @@ pub struct PopoverWindow {
     dpi_scale: f32,
     current_phys_size: (u32, u32),
     current_logical_height: f32,
+    last_content_height: f32,
+    recording_hotkey: Option<HotkeySlot>,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
 }
@@ -143,6 +168,8 @@ impl PopoverWindow {
             dpi_scale,
             current_phys_size: (phys_w, phys_h),
             current_logical_height: BASE_LOGICAL_HEIGHT,
+            last_content_height: BASE_LOGICAL_HEIGHT,
+            recording_hotkey: None,
             camera_tex: None,
             mirrored_buf: Vec::new(),
         })
@@ -154,7 +181,7 @@ impl PopoverWindow {
 
     pub fn has_pending_input(&self) -> bool {
         let s = self.shared.borrow();
-        !s.events.is_empty() || s.deactivated
+        !s.events.is_empty() || !s.raw_keys.is_empty() || s.deactivated
     }
 
     pub fn toggle(&mut self) {
@@ -173,6 +200,7 @@ impl PopoverWindow {
         let mut s = self.shared.borrow_mut();
         s.deactivated = false;
         s.events.clear();
+        s.raw_keys.clear();
         self.visible = true;
         self.shown_at = Instant::now();
     }
@@ -315,32 +343,58 @@ impl PopoverWindow {
 
         let show_auth_panel =
             settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active;
-        let list_extra = if enrolled_faces.is_empty() {
-            0.0
-        } else {
-            (enrolled_faces.len() as f32 * 26.0).min(110.0)
-        };
-        let notice_extra = if enroll_notice.is_some() { 20.0 } else { 0.0 };
-        let desired_h = if show_auth_panel {
-            BASE_LOGICAL_HEIGHT + 118.0 + list_extra + notice_extra
+        let floor_h = if show_auth_panel {
+            BASE_LOGICAL_HEIGHT + 118.0
         } else {
             BASE_LOGICAL_HEIGHT
         };
+        let desired_h = self.last_content_height.max(floor_h).clamp(BASE_LOGICAL_HEIGHT, MAX_LOGICAL_HEIGHT);
         if (desired_h - self.current_logical_height).abs() > 4.0 {
             self.position_above_tray(desired_h, false);
         }
 
-        let events = {
+        let (events, raw_keys) = {
             let mut s = self.shared.borrow_mut();
             if s.deactivated && self.shown_at.elapsed().as_millis() > 150 {
                 s.deactivated = false;
+                s.raw_keys.clear();
                 drop(s);
+                if self.recording_hotkey.take().is_some() {
+                    actions.hotkey_recording_active = Some(false);
+                }
                 self.hide();
                 return actions;
             }
             s.deactivated = false;
-            std::mem::take(&mut s.events)
+            (
+                std::mem::take(&mut s.events),
+                std::mem::take(&mut s.raw_keys),
+            )
         };
+
+        let mut recording_state_msg: Option<bool> = None;
+        let mut recorded_hotkey_changed = false;
+        if let Some(slot) = self.recording_hotkey {
+            for press in raw_keys {
+                if press.vk == 0x1B {
+                    self.recording_hotkey = None;
+                    recording_state_msg = Some(false);
+                    break;
+                }
+                if !is_modifier_vk(press.vk) && press.modifiers != 0 {
+                    let binding = HotkeyBinding::from_combo(press.modifiers, press.vk);
+                    match slot {
+                        HotkeySlot::Recenter => settings.hotkey_recenter = binding,
+                        HotkeySlot::Pause => settings.hotkey_pause = binding,
+                        HotkeySlot::Unlock => settings.hotkey_unlock = binding,
+                    }
+                    self.recording_hotkey = None;
+                    recorded_hotkey_changed = true;
+                    recording_state_msg = Some(false);
+                    break;
+                }
+            }
+        }
 
         self.egui_ctx.set_pixels_per_point(self.dpi_scale);
         let mut raw_input = RawInput {
@@ -359,6 +413,8 @@ impl PopoverWindow {
             .native_pixels_per_point = Some(self.dpi_scale);
 
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
+        let prev_recording = self.recording_hotkey;
+        let mut recorded_content_h = self.last_content_height;
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
@@ -368,7 +424,7 @@ impl PopoverWindow {
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    let scroll_out = egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(LOGICAL_WIDTH - 28.0);
                         actions = draw_popover_ui(
                             ui,
@@ -382,10 +438,25 @@ impl PopoverWindow {
                             camera_status,
                             auth_locked,
                             cam_tex_id,
+                            &mut self.recording_hotkey,
                         );
                     });
+                    recorded_content_h = scroll_out.content_size.y + 28.0;
                 });
         });
+
+        self.last_content_height = recorded_content_h;
+        if recorded_hotkey_changed {
+            actions.hotkeys_changed = true;
+            actions.settings_changed = true;
+        }
+        if let Some(msg) = recording_state_msg {
+            actions.hotkey_recording_active = Some(msg);
+        } else if prev_recording.is_none() && self.recording_hotkey.is_some() {
+            actions.hotkey_recording_active = Some(true);
+        } else if prev_recording.is_some() && self.recording_hotkey.is_none() {
+            actions.hotkey_recording_active = Some(false);
+        }
 
         let (mut renderer_output, _, _) = split_output(full_output);
         renderer_output.pixels_per_point = self.dpi_scale;
@@ -421,6 +492,7 @@ fn draw_popover_ui(
     camera_status: &CameraStatus,
     auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
+    recording_hotkey: &mut Option<HotkeySlot>,
 ) -> PopoverActions {
     let mut actions = PopoverActions::default();
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
@@ -485,6 +557,8 @@ fn draw_popover_ui(
             faces,
             auth_tags,
             settings.authorized_faces_only && !enrolled_faces.is_empty(),
+            settings.intruder_min_area,
+            settings.intruder_max_gaze_deg,
             output.face_count,
             auth_locked,
             cam_tex_id,
@@ -509,11 +583,26 @@ fn draw_popover_ui(
     if trigger_row(ui, "Someone else looks", &mut settings.intruder_enabled, None) {
         actions.settings_changed = true;
     }
+    if settings.intruder_enabled {
+        egui::CollapsingHeader::new(
+            RichText::new("Shoulder-surf sensitivity")
+                .size(11.0)
+                .color(Color32::from_rgb(174, 174, 180)),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            draw_shoulder_surf_panel(ui, settings, &mut actions);
+        });
+    }
+    let unlock_tip = format!(
+        "Require an enrolled face profile to keep the screen unblurred. Emergency unlock: {}",
+        settings.hotkey_unlock.label
+    );
     if trigger_row(
         ui,
         "Authorized faces only",
         &mut settings.authorized_faces_only,
-        Some("Require an enrolled face profile to keep the screen unblurred. Emergency unlock: Ctrl+Alt+U"),
+        Some(&unlock_tip),
     ) {
         actions.auth_toggled = Some(settings.authorized_faces_only);
         actions.settings_changed = true;
@@ -585,6 +674,18 @@ fn draw_popover_ui(
 
     ui.separator();
 
+    egui::CollapsingHeader::new(
+        RichText::new("Shortcuts")
+            .size(11.5)
+            .color(Color32::from_rgb(200, 200, 206)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        draw_shortcuts_panel(ui, settings, recording_hotkey);
+    });
+
+    ui.separator();
+
     // 5. Footer
     ui.horizontal(|ui| {
         if ui.button("Recenter").clicked() {
@@ -595,19 +696,159 @@ fn draw_popover_ui(
             settings.enabled = !settings.enabled;
             actions.settings_changed = true;
         }
-        ui.label(
-            RichText::new("Ctrl+Alt+C · S")
-                .font(FontId::monospace(10.0))
-                .color(Color32::from_rgb(115, 115, 122)),
-        );
+        if ui.small_button("Reset Defaults").clicked() {
+            actions.reset_defaults = true;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Quit").clicked() {
                 actions.quit = true;
             }
         });
     });
+    ui.label(
+        RichText::new(format!(
+            "{} · {} · {}",
+            settings.hotkey_recenter.label,
+            settings.hotkey_pause.label,
+            settings.hotkey_unlock.label
+        ))
+        .font(FontId::monospace(9.5))
+        .color(Color32::from_rgb(115, 115, 122)),
+    );
 
     actions
+}
+
+fn draw_shoulder_surf_panel(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    actions: &mut PopoverActions,
+) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(38, 38, 42))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(276.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().slider_width = 272.0;
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Min proximity (Far..Close)")
+                        .size(10.5)
+                        .color(Color32::from_rgb(200, 200, 206)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.3}", settings.intruder_min_area))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(174, 174, 180)),
+                    );
+                });
+            });
+            if ui
+                .add(
+                    egui::Slider::new(&mut settings.intruder_min_area, 0.005..=0.050)
+                        .step_by(0.001)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                actions.settings_changed = true;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Gaze angle cone (Direct..Wide)")
+                        .size(10.5)
+                        .color(Color32::from_rgb(200, 200, 206)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{}°", settings.intruder_max_gaze_deg.round() as i32))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(174, 174, 180)),
+                    );
+                });
+            });
+            if ui
+                .add(
+                    egui::Slider::new(&mut settings.intruder_max_gaze_deg, 15.0..=65.0)
+                        .step_by(1.0)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                actions.settings_changed = true;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Dwell delay")
+                        .size(10.5)
+                        .color(Color32::from_rgb(200, 200, 206)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.1}s", settings.intruder_confirm_secs))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(174, 174, 180)),
+                    );
+                });
+            });
+            if ui
+                .add(
+                    egui::Slider::new(&mut settings.intruder_confirm_secs, 0.1..=2.5)
+                        .step_by(0.1)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                actions.settings_changed = true;
+            }
+        });
+}
+
+fn draw_shortcuts_panel(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    recording_hotkey: &mut Option<HotkeySlot>,
+) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(38, 38, 42))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(276.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+            let rows = [
+                ("Recenter", HotkeySlot::Recenter, &settings.hotkey_recenter.label),
+                ("Pause / Release", HotkeySlot::Pause, &settings.hotkey_pause.label),
+                ("Emergency Unlock", HotkeySlot::Unlock, &settings.hotkey_unlock.label),
+            ];
+            for (title, slot, current_label) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(11.0)
+                            .color(Color32::from_rgb(215, 215, 220)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_recording = *recording_hotkey == Some(slot);
+                        let btn_text = if is_recording {
+                            "Press keys (Esc)…"
+                        } else {
+                            current_label.as_str()
+                        };
+                        if ui.small_button(btn_text).clicked() {
+                            *recording_hotkey = if is_recording { None } else { Some(slot) };
+                        }
+                    });
+                });
+            }
+        });
 }
 
 fn draw_authorized_faces_panel(
@@ -739,7 +980,7 @@ fn draw_authorized_faces_panel(
             }
 
             ui.label(
-                RichText::new("Emergency unlock: Ctrl+Alt+U")
+                RichText::new(format!("Emergency unlock: {}", settings.hotkey_unlock.label))
                     .size(10.0)
                     .color(Color32::from_rgb(142, 142, 150)),
             );
@@ -802,6 +1043,8 @@ fn draw_camera_preview(
     faces: &[DetectedFace],
     auth_tags: &[FaceAuthTag],
     auth_active: bool,
+    intruder_min_area: f64,
+    intruder_max_gaze_deg: f64,
     face_count: usize,
     auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
@@ -836,7 +1079,18 @@ fn draw_camera_preview(
             );
 
             let tag = auth_tags.get(i).unwrap_or(&FaceAuthTag::Unchecked);
-            let (color, tag_text) = if auth_active {
+            let is_secondary = Some(i) != primary_idx;
+            let is_passerby = is_secondary
+                && (face.sample.area < intruder_min_area
+                    || face.sample.yaw.abs() > intruder_max_gaze_deg
+                    || face.sample.pitch.abs() > intruder_max_gaze_deg);
+
+            let (color, tag_text) = if is_passerby {
+                (
+                    Color32::from_rgb(130, 130, 138),
+                    Some("Passerby".to_string()),
+                )
+            } else if auth_active {
                 match tag {
                     FaceAuthTag::Authorized { label, score } => (
                         Color32::from_rgb(52, 199, 89),
@@ -1217,16 +1471,28 @@ unsafe extern "system" fn popover_wndproc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_KEYUP => {
-            let pressed = msg == WM_KEYDOWN;
-            if let Some(key) = vk_to_egui_key(wparam.0 as u32) {
-                state.shared.borrow_mut().events.push(Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                });
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let vk = wparam.0 as u32;
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            if pressed && !is_repeat {
+                let modifiers = current_hotkey_modifiers();
+                state
+                    .shared
+                    .borrow_mut()
+                    .raw_keys
+                    .push(RawKeyPress { vk, modifiers });
+            }
+            if msg == WM_KEYDOWN || msg == WM_KEYUP {
+                if let Some(key) = vk_to_egui_key(vk) {
+                    state.shared.borrow_mut().events.push(Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
             }
             LRESULT(0)
         }
@@ -1237,6 +1503,29 @@ unsafe extern "system" fn popover_wndproc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn current_hotkey_modifiers() -> u32 {
+    unsafe {
+        let mut m = 0u32;
+        if (GetKeyState(0x11) & (0x8000u16 as i16)) != 0 {
+            m |= MOD_FLAG_CTRL;
+        }
+        if (GetKeyState(0x12) & (0x8000u16 as i16)) != 0 {
+            m |= MOD_FLAG_ALT;
+        }
+        if (GetKeyState(0x10) & (0x8000u16 as i16)) != 0 {
+            m |= MOD_FLAG_SHIFT;
+        }
+        if ((GetKeyState(0x5B) | GetKeyState(0x5C)) & (0x8000u16 as i16)) != 0 {
+            m |= MOD_FLAG_WIN;
+        }
+        m
+    }
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
 fn vk_to_egui_key(vk: u32) -> Option<Key> {
@@ -1404,6 +1693,7 @@ mod tests {
                                 &CameraStatus::Active,
                                 false,
                                 None,
+                                &mut None,
                             );
                         });
                     });
@@ -1565,5 +1855,47 @@ mod tests {
             "expected physical height update after auth panel opened"
         );
         assert!(pop.rtv.is_some(), "rtv missing after live resize");
+
+        // Verify hotkey recording captures modifier+key and cancels on Esc.
+        pop.recording_hotkey = Some(HotkeySlot::Recenter);
+        pop.shared.borrow_mut().raw_keys.push(RawKeyPress {
+            vk: b'R' as u32,
+            modifiers: MOD_FLAG_CTRL | MOD_FLAG_SHIFT,
+        });
+        let hk_actions = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &enroll,
+            None,
+            &CameraStatus::Active,
+            false,
+        );
+        assert!(hk_actions.hotkeys_changed);
+        assert_eq!(hk_actions.hotkey_recording_active, Some(false));
+        assert_eq!(settings.hotkey_recenter.label, "Ctrl+Shift+R");
+        assert!(pop.recording_hotkey.is_none());
+
+        pop.recording_hotkey = Some(HotkeySlot::Pause);
+        pop.shared.borrow_mut().raw_keys.push(RawKeyPress {
+            vk: 0x1B,
+            modifiers: 0,
+        });
+        let esc_actions = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &enroll,
+            None,
+            &CameraStatus::Active,
+            false,
+        );
+        assert!(!esc_actions.hotkeys_changed);
+        assert_eq!(esc_actions.hotkey_recording_active, Some(false));
+        assert_eq!(settings.hotkey_pause.label, "Ctrl+Alt+S");
     }
 }

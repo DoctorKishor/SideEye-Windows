@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -47,8 +47,10 @@ const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
-/// Locked 60 fps cadence (~16.67 ms) while popover or overlay animation is active.
-const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+/// Locked 60 fps cadence (~16.67 ms) while screen blur overlay is active.
+const OVERLAY_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+/// Open popover UI repaint cadence (~30 fps); 0 fps when closed.
+const POPOVER_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 /// Normal periodic embedding refresh while a face stays present.
 const EMBED_REFRESH_SECS: f64 = 1.5;
 /// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
@@ -69,6 +71,8 @@ struct WorkerFlags {
     force_embed: Arc<AtomicBool>,
     mismatch_active: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
+    away_active: Arc<AtomicBool>,
+    secondary_min_area_bits: Arc<AtomicU32>,
 }
 
 enum WorkerMsg {
@@ -132,7 +136,12 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let mut coord_events = Box::new(CoordEvents::default());
     let coord_hwnd = create_coord_hwnd(&mut *coord_events)?;
-    let _hotkeys = HotKeys::register_defaults(coord_hwnd);
+    let mut hotkeys = HotKeys::register(
+        coord_hwnd,
+        &settings.hotkey_pause,
+        &settings.hotkey_recenter,
+        &settings.hotkey_unlock,
+    );
     unsafe {
         let _ = WTSRegisterSessionNotification(coord_hwnd, NOTIFY_FOR_THIS_SESSION);
     }
@@ -140,6 +149,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut tray = TrayController::new(
         TrayStatus::from_state(settings.enabled, false, ShieldReason::None),
         settings.authorized_faces_only,
+        &settings.hotkey_pause.label,
+        &settings.hotkey_recenter.label,
+        &settings.hotkey_unlock.label,
     )?;
     let mut popover = PopoverWindow::new(start_instant)?;
     if open_popover {
@@ -157,6 +169,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         force_embed: Arc::new(AtomicBool::new(false)),
         mismatch_active: Arc::new(AtomicBool::new(false)),
         check_intruder_auth: Arc::new(AtomicBool::new(settings.intruder_enabled)),
+        away_active: Arc::new(AtomicBool::new(false)),
+        secondary_min_area_bits: Arc::new(AtomicU32::new(
+            (settings.intruder_min_area as f32).to_bits(),
+        )),
     };
 
     let worker_rx = spawn_detector_worker(
@@ -168,6 +184,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         Arc::clone(&flags.force_embed),
         Arc::clone(&flags.mismatch_active),
         Arc::clone(&flags.check_intruder_auth),
+        Arc::clone(&flags.away_active),
+        Arc::clone(&flags.secondary_min_area_bits),
     );
     if !demo && settings.enabled {
         camera.start();
@@ -185,8 +203,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut suspended = false;
     let mut running = true;
     let mut demo_idx = 0usize;
-    let mut last_overlay_tick = Instant::now() - ACTIVE_FRAME_INTERVAL;
-    let mut last_popover_render = Instant::now() - ACTIVE_FRAME_INTERVAL;
+    let mut last_overlay_tick = Instant::now() - OVERLAY_FRAME_INTERVAL;
+    let mut last_popover_render = Instant::now() - POPOVER_FRAME_INTERVAL;
     let mut next_frame_deadline = Instant::now();
     let frame_timer = HighResFrameTimer::new();
     let mut popover_needs_repaint = popover.is_visible();
@@ -505,6 +523,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                                     Some(i) != primary_idx
                                                         && f.sample.area
                                                             >= engine.config.intruder_min_area
+                                                        && f.sample.yaw.abs()
+                                                            <= engine.config.intruder_max_gaze_deg
+                                                        && f.sample.pitch.abs()
+                                                            <= engine.config.intruder_max_gaze_deg
                                                 })
                                                 .any(|(i, _)| {
                                                     !matches!(
@@ -555,6 +577,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             };
 
                             let output = engine.process(&samples, time_secs);
+                            flags
+                                .away_active
+                                .store(engine.is_away_active(), Ordering::Relaxed);
                             current_output = output;
                             current_faces = faces;
 
@@ -565,6 +590,13 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 popover_needs_repaint = true;
                             }
 
+                            let has_close_secondary = current_faces
+                                .iter()
+                                .enumerate()
+                                .any(|(i, f)| {
+                                    Some(i) != primary_idx
+                                        && f.sample.area >= settings.intruder_min_area
+                                });
                             let deviation = match (output.yaw_offset, output.pitch_offset) {
                                 (Some(y), Some(p)) => {
                                     y.abs().max(p.abs() * engine.config.pitch_weight)
@@ -576,6 +608,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 output.level,
                                 output.calibrating,
                                 current_faces.len(),
+                                has_close_secondary,
                                 deviation,
                                 settings.comfort_zone,
                                 mismatch_streak,
@@ -601,7 +634,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
             if popover.is_visible() {
                 let has_input = popover.has_pending_input();
-                let due = last_popover_render.elapsed() >= ACTIVE_FRAME_INTERVAL;
+                let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
                 if has_input || popover_needs_repaint || due {
                     last_popover_render = Instant::now();
                     let enroll_progress = match &enrollment {
@@ -637,6 +670,73 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     popover_needs_repaint = false;
                     flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
 
+                    if let Some(recording_active) = pa.hotkey_recording_active {
+                        if recording_active {
+                            hotkeys.unregister_all();
+                        } else {
+                            hotkeys.reregister(
+                                &settings.hotkey_pause,
+                                &settings.hotkey_recenter,
+                                &settings.hotkey_unlock,
+                            );
+                        }
+                    }
+                    if pa.hotkeys_changed {
+                        hotkeys.reregister(
+                            &settings.hotkey_pause,
+                            &settings.hotkey_recenter,
+                            &settings.hotkey_unlock,
+                        );
+                        tray.set_hotkey_labels(
+                            &settings.hotkey_pause.label,
+                            &settings.hotkey_recenter.label,
+                            &settings.hotkey_unlock.label,
+                        );
+                    }
+                    if pa.reset_defaults {
+                        reset_settings_to_defaults(&mut settings, &mut engine);
+                        settings.save();
+                        crate::settings::sync_autostart(settings.start_with_windows);
+                        overlay.set_multi_monitor(settings.multi_monitor);
+                        hotkeys.reregister(
+                            &settings.hotkey_pause,
+                            &settings.hotkey_recenter,
+                            &settings.hotkey_unlock,
+                        );
+                        tray.set_hotkey_labels(
+                            &settings.hotkey_pause.label,
+                            &settings.hotkey_recenter.label,
+                            &settings.hotkey_unlock.label,
+                        );
+                        perform_emergency_unlock(
+                            &mut settings,
+                            &mut engine,
+                            &mut overlay,
+                            &tray,
+                            &flags,
+                            &mut enrollment,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &mut auth_tags,
+                            &mut current_output,
+                        );
+                        apply_active_state(
+                            &settings,
+                            suspended,
+                            demo,
+                            &mut camera,
+                            &mut overlay,
+                            &mut engine,
+                            &mut current_output,
+                            &mut current_faces,
+                            &mut auth_tags,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &flags,
+                            &enrolled_faces,
+                        );
+                        popover_needs_repaint = true;
+                    }
                     if pa.multi_monitor_changed {
                         overlay.set_multi_monitor(settings.multi_monitor);
                     }
@@ -758,30 +858,37 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 current_output.reason,
             ));
 
-            let active_render = !overlay.is_clear() || popover.is_visible();
-            if active_render {
+            let frame_period = if !overlay.is_clear() {
+                Some(OVERLAY_FRAME_INTERVAL)
+            } else if popover.is_visible() {
+                Some(POPOVER_FRAME_INTERVAL)
+            } else {
+                None
+            };
+            if let Some(period) = frame_period {
                 let now = Instant::now();
                 if next_frame_deadline <= now {
-                    next_frame_deadline = now + ACTIVE_FRAME_INTERVAL;
+                    next_frame_deadline = now + period;
                 } else {
-                    while next_frame_deadline + ACTIVE_FRAME_INTERVAL <= now {
-                        next_frame_deadline += ACTIVE_FRAME_INTERVAL;
+                    while next_frame_deadline + period <= now {
+                        next_frame_deadline += period;
                     }
                 }
                 let wait_dur = next_frame_deadline.saturating_duration_since(now);
+                let max_wait = period.as_millis().clamp(16, 40) as u32;
                 if let Some(ref timer) = frame_timer {
                     if timer.arm(wait_dur) {
                         let handles = [timer.handle];
                         let _ = MsgWaitForMultipleObjectsEx(
                             Some(&handles),
-                            20,
+                            max_wait,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
                         );
                     } else {
                         let _ = MsgWaitForMultipleObjectsEx(
                             None,
-                            wait_dur.as_millis().clamp(1, 16) as u32,
+                            wait_dur.as_millis().clamp(1, max_wait as u128) as u32,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
                         );
@@ -789,12 +896,12 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 } else {
                     let _ = MsgWaitForMultipleObjectsEx(
                         None,
-                        wait_dur.as_millis().clamp(1, 16) as u32,
+                        wait_dur.as_millis().clamp(1, max_wait as u128) as u32,
                         QS_ALLINPUT,
                         MWMO_INPUTAVAILABLE,
                     );
                 }
-                next_frame_deadline += ACTIVE_FRAME_INTERVAL;
+                next_frame_deadline += period;
             } else {
                 let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 next_frame_deadline = Instant::now();
@@ -842,12 +949,18 @@ impl Drop for HighResFrameTimer {
     }
 }
 
+fn reset_settings_to_defaults(settings: &mut Settings, engine: &mut ShieldEngine) {
+    *settings = Settings::default();
+    *engine = ShieldEngine::new(settings.engine_config(), None);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_fast_track_camera(
     popover_visible: bool,
     output_level: f64,
     calibrating: bool,
     face_count: usize,
+    has_close_secondary: bool,
     deviation: f64,
     comfort_zone: f64,
     mismatch_streak: u8,
@@ -857,6 +970,7 @@ fn should_fast_track_camera(
         || output_level > 0.0
         || calibrating
         || face_count != 1
+        || has_close_secondary
         || deviation > comfort_zone * 0.35
         || mismatch_streak > 0
         || enrolling
@@ -991,6 +1105,10 @@ fn apply_active_state(
     flags
         .check_intruder_auth
         .store(settings.intruder_enabled, Ordering::Relaxed);
+    flags.secondary_min_area_bits.store(
+        (settings.intruder_min_area as f32).to_bits(),
+        Ordering::Relaxed,
+    );
 
     if demo {
         return;
@@ -1014,13 +1132,15 @@ fn apply_active_state(
 #[allow(clippy::too_many_arguments)]
 fn spawn_detector_worker(
     cam_rx: Receiver<CameraEvent>,
-    fast_tracking: Arc<AtomicBool>,
+    _fast_tracking: Arc<AtomicBool>,
     popover_visible: Arc<AtomicBool>,
     auth_enabled: Arc<AtomicBool>,
     enrolling: Arc<AtomicBool>,
     force_embed: Arc<AtomicBool>,
     mismatch_active: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
+    away_active: Arc<AtomicBool>,
+    secondary_min_area_bits: Arc<AtomicU32>,
 ) -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::sync_channel(4);
     thread::Builder::new()
@@ -1046,10 +1166,18 @@ fn spawn_detector_worker(
                     }
                     CameraEvent::Frame(frame) => {
                         let is_enrolling = enrolling.load(Ordering::Relaxed);
-                        let resting = !is_enrolling && !fast_tracking.load(Ordering::Relaxed);
+                        let min_area = f32::from_bits(secondary_min_area_bits.load(Ordering::Relaxed)) as f64;
                         let faces = if let Some(det) = detector.as_mut() {
-                            det.detect(&frame.rgb, frame.width, frame.height, resting)
-                                .unwrap_or_default()
+                            det.detect_with_options(
+                                &frame.rgb,
+                                frame.width,
+                                frame.height,
+                                away_active.load(Ordering::Relaxed),
+                                popover_visible.load(Ordering::Relaxed),
+                                min_area,
+                                check_intruder_auth.load(Ordering::Relaxed),
+                            )
+                            .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -1358,11 +1486,33 @@ mod tests {
 
     #[test]
     fn fast_tracking_triggers_on_popover_or_35_percent_deviation() {
-        // Resting (15 fps): popover closed, centered within 35% of 15 deg (5.25 deg).
-        assert!(!should_fast_track_camera(false, 0.0, false, 1, 5.0, 15.0, 0, false));
+        // Resting (8 fps): popover closed, centered within 35% of 15 deg (5.25 deg).
+        assert!(!should_fast_track_camera(false, 0.0, false, 1, false, 5.0, 15.0, 0, false));
         // Over 35% comfort zone -> 30 fps.
-        assert!(should_fast_track_camera(false, 0.0, false, 1, 5.5, 15.0, 0, false));
+        assert!(should_fast_track_camera(false, 0.0, false, 1, false, 5.5, 15.0, 0, false));
+        // Close secondary face present -> 30 fps.
+        assert!(should_fast_track_camera(false, 0.0, false, 2, true, 1.0, 15.0, 0, false));
         // Popover visible while centered -> 30 fps.
-        assert!(should_fast_track_camera(true, 0.0, false, 1, 1.0, 15.0, 0, false));
+        assert!(should_fast_track_camera(true, 0.0, false, 1, false, 1.0, 15.0, 0, false));
+    }
+
+    #[test]
+    fn reset_defaults_restores_config_and_clears_center_while_keeping_faces() {
+        let mut settings = Settings::default();
+        settings.comfort_zone = 25.0;
+        settings.intruder_min_area = 0.04;
+        settings.hotkey_recenter = crate::settings::HotkeyBinding::from_combo(
+            crate::settings::MOD_FLAG_CTRL | crate::settings::MOD_FLAG_SHIFT,
+            b'X' as u32,
+        );
+        settings.set_saved_head_pose(Some(sideeye_core::HeadPose::new(6.0, -3.0)));
+        let mut engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
+        assert!(engine.center.is_some());
+
+        reset_settings_to_defaults(&mut settings, &mut engine);
+        assert_eq!(settings, Settings::default());
+        assert!(settings.saved_center.is_none());
+        assert!(engine.center.is_none(), "reset must clear center for fresh auto-calibration");
+        assert_eq!(settings.hotkey_recenter.label, "Ctrl+Alt+C");
     }
 }

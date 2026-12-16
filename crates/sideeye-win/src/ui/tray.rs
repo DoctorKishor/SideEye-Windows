@@ -48,6 +48,8 @@ pub enum TrayAction {
 pub struct TrayController {
     tray: TrayIcon,
     current_status: TrayStatus,
+    item_toggle: MenuItem,
+    item_recenter: MenuItem,
     item_auth: CheckMenuItem,
     id_toggle: MenuId,
     id_recenter: MenuId,
@@ -56,12 +58,18 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn new(initial: TrayStatus, initial_auth_only: bool) -> Result<Self, String> {
+    pub fn new(
+        initial: TrayStatus,
+        initial_auth_only: bool,
+        pause_hotkey: &str,
+        recenter_hotkey: &str,
+        unlock_hotkey: &str,
+    ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_toggle = MenuItem::new("Pause / Resume (Ctrl+Alt+S)", true, None);
-        let item_recenter = MenuItem::new("Recenter (Ctrl+Alt+C)", true, None);
+        let item_toggle = MenuItem::new(format!("Pause / Resume ({pause_hotkey})"), true, None);
+        let item_recenter = MenuItem::new(format!("Recenter ({recenter_hotkey})"), true, None);
         let item_auth = CheckMenuItem::new(
-            "Authorized Faces Only (Ctrl+Alt+U off)",
+            format!("Authorized Faces Only ({unlock_hotkey} off)"),
             true,
             initial_auth_only,
             None,
@@ -91,12 +99,23 @@ impl TrayController {
         Ok(Self {
             tray,
             current_status: initial,
+            item_toggle,
+            item_recenter,
             item_auth,
             id_toggle,
             id_recenter,
             id_auth,
             id_quit,
         })
+    }
+
+    pub fn set_hotkey_labels(&self, pause_hotkey: &str, recenter_hotkey: &str, unlock_hotkey: &str) {
+        self.item_toggle
+            .set_text(format!("Pause / Resume ({pause_hotkey})"));
+        self.item_recenter
+            .set_text(format!("Recenter ({recenter_hotkey})"));
+        self.item_auth
+            .set_text(format!("Authorized Faces Only ({unlock_hotkey} off)"));
     }
 
     pub fn set_authorized_faces_checked(&self, checked: bool) {

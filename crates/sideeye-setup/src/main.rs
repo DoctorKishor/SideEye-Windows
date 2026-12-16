@@ -9,8 +9,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Color32, Context, CornerRadius, Event, Key, Layout, Modifiers, MouseWheelUnit,
-    PointerButton, Pos2, RawInput, Rect, RichText, Stroke, Vec2,
+    Align, Color32, ColorImage, Context, CornerRadius, Event, Key, Layout, Modifiers,
+    MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, RichText, Stroke, TextureHandle,
+    TextureOptions, Vec2,
 };
 use egui_directx11::{split_output, Renderer};
 use windows::core::{Interface, PCWSTR};
@@ -38,15 +39,17 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IsIconic,
-    KillTimer, LoadCursorW, MINMAXINFO, MSG, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SIZE_MINIMIZED, SPI_GETWORKAREA,
-    SWP_NOZORDER, SW_SHOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPED, WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX, WS_THICKFRAME, HTCLIENT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetSystemMetrics, IsIconic, KillTimer, LoadCursorW, LoadImageW, MINMAXINFO, MSG,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassExW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOZORDER,
+    SW_SHOW, SendMessageW, SetCursor, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IMAGE_ICON, LR_DEFAULTCOLOR, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 use installer::{
@@ -60,6 +63,7 @@ const WINDOW_H: f32 = 430.0;
 const MIN_W: f32 = 460.0;
 const MIN_H: f32 = 380.0;
 const RESIZE_TIMER_ID: usize = 1;
+const BRAND_64_RGBA: &[u8] = include_bytes!("../assets/brand_64.rgba");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WizardScreen {
@@ -91,6 +95,7 @@ struct SetupWindow {
     rtv: Option<ID3D11RenderTargetView>,
     egui_ctx: Context,
     renderer: Renderer,
+    brand_tex: TextureHandle,
     shared: Rc<RefCell<SharedInput>>,
     dpi_scale: f32,
     logical_w: f32,
@@ -194,16 +199,40 @@ impl SetupWindow {
         } else {
             "SideEye Setup"
         });
-        let hinstance = unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))? };
+        let hinstance: windows::Win32::Foundation::HINSTANCE = unsafe {
+            GetModuleHandleW(None)
+                .map_err(|e| format!("GetModuleHandleW: {e}"))?
+                .into()
+        };
 
-        let wc = WNDCLASSW {
+        let load_icon = |sz: i32| -> HICON {
+            unsafe {
+                LoadImageW(
+                    Some(hinstance),
+                    PCWSTR(1usize as *const u16),
+                    IMAGE_ICON,
+                    sz,
+                    sz,
+                    LR_DEFAULTCOLOR,
+                )
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+            }
+        };
+        let big_icon = load_icon(unsafe { GetSystemMetrics(SM_CXICON).max(32) });
+        let small_icon = load_icon(unsafe { GetSystemMetrics(SM_CXSMICON).max(16) });
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(setup_wndproc),
-            hInstance: hinstance.into(),
+            hInstance: hinstance,
+            hIcon: big_icon,
+            hIconSm: small_icon,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        unsafe { RegisterClassExW(&wc) };
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
         let user_data = Box::into_raw(Box::new(SetupWndUserData {
@@ -223,13 +252,29 @@ impl SetupWindow {
                 WINDOW_H as i32,
                 None,
                 None,
-                Some(hinstance.into()),
+                Some(hinstance),
                 Some(user_data as *const _),
             )
             .map_err(|e| format!("CreateWindowExW: {e}"))?
         };
         unsafe {
             (*user_data).hwnd = hwnd;
+            if !big_icon.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big_icon.0 as isize)),
+                );
+            }
+            if !small_icon.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small_icon.0 as isize)),
+                );
+            }
             let dark: u32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -272,6 +317,11 @@ impl SetupWindow {
         let (device, context, swap_chain, rtv) = create_d3d11(hwnd, phys_w, phys_h)?;
         let egui_ctx = Context::default();
         egui_ctx.set_pixels_per_point(dpi_scale);
+        let brand_tex = egui_ctx.load_texture(
+            "setup_brand_logo",
+            ColorImage::from_rgba_unmultiplied([64, 64], BRAND_64_RGBA),
+            TextureOptions::LINEAR,
+        );
         let renderer = Renderer::new(&device)
             .map_err(|e| format!("egui_directx11 Renderer::new: {e:?}"))?;
 
@@ -283,6 +333,7 @@ impl SetupWindow {
             rtv: Some(rtv),
             egui_ctx,
             renderer,
+            brand_tex,
             shared,
             dpi_scale,
             logical_w: WINDOW_W,
@@ -366,11 +417,12 @@ impl SetupWindow {
             .native_pixels_per_point = Some(self.dpi_scale);
 
         let hwnd = self.hwnd;
+        let brand_tex_id = self.brand_tex.id();
         let state_ref = Rc::clone(&self.state);
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             let mut st = state_ref.borrow_mut();
             poll_workers(&mut st);
-            draw_wizard_ui(ui, hwnd, &mut st);
+            draw_wizard_ui(ui, hwnd, brand_tex_id, &mut st);
         });
 
         self.shared.borrow_mut().client_cursor = full_output.platform_output.cursor_icon;
@@ -453,7 +505,12 @@ fn start_uninstall_worker(st: &mut WizardState) {
     });
 }
 
-fn draw_wizard_ui(ui: &mut egui::Ui, hwnd: HWND, st: &mut WizardState) {
+fn draw_wizard_ui(
+    ui: &mut egui::Ui,
+    hwnd: HWND,
+    brand_tex_id: egui::TextureId,
+    st: &mut WizardState,
+) {
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -465,11 +522,13 @@ fn draw_wizard_ui(ui: &mut egui::Ui, hwnd: HWND, st: &mut WizardState) {
 
             // Header
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 14.0, Color32::from_rgb(46, 125, 220));
-                ui.painter()
-                    .circle_filled(rect.center(), 5.5, Color32::WHITE);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                ui.painter().image(
+                    brand_tex_id,
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(

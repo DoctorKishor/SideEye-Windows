@@ -1,119 +1,145 @@
-# SideEye for Windows 👀
+<div align="center">
 
-**A lightweight, native Windows 11 privacy screen that uses the webcam you already have.** Built in Rust as a single portable `.exe`, inspired by the original macOS app **[ishmael07/SideEye](https://github.com/ishmael07/SideEye)**.
+<img src="docs/assets/icon.png" alt="SideEye for Windows icon" width="144" height="144" />
 
-Your screen blurs automatically when:
+# SideEye for Windows
 
-- **You look away:** A Direct3D 11 / DirectComposition frosted blur sweeps in from the side you turned away from, keeping the half you are still looking at readable (`Blur sweeps in as I turn`).
-- **You walk away:** No face in frame, full screen shield.
-- **Someone else looks:** Detects shoulder-surfers behind you, with configurable proximity, gaze angle cone, and dwell-delay filters so casual passersby in public spaces are ignored.
-- **Authorized faces only (optional):** Enroll one or more authorized face profiles locally (`MobileFaceNet`) so unknown viewers lock the screen, with `Ctrl+Alt+U` emergency unlock and automatic failsafes.
+**A lightweight, native Windows 11 privacy shield powered by the webcam you already have.**
 
-No account, no subscription, no telemetry. Free and open source (MIT).
+*Your screen automatically frosted-blurs the moment you look away, step away, or someone peeks over your shoulder — with 100% on-device AI.*
 
-**[Download Latest Release](https://github.com/DoctorKishor/SideEye-Windows/releases/latest)**
+<p>
+  <a href="https://github.com/DoctorKishor/SideEye-Windows/releases/latest">
+    <img src="https://img.shields.io/github/v/release/DoctorKishor/SideEye-Windows?style=for-the-badge&color=2e7ddc&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 11" />
+  <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20D3D11-f74c00?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-34c759?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye-setup.exe"><strong>Download Setup Wizard (<code>sideeye-setup.exe</code>)</strong></a>
+  &nbsp;&bull;&nbsp;
+  <a href="https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye.exe"><strong>Download Portable (<code>sideeye.exe</code>)</strong></a>
+  &nbsp;&bull;&nbsp;
+  <a href="https://github.com/ishmael07/SideEye">Inspired by macOS SideEye</a>
+</p>
+
+</div>
+
+---
+
+## Why SideEye?
+
+Working in coffee shops, open offices, trains, or flights shouldn't mean constantly tilting your laptop away from curious eyes. **SideEye for Windows** brings the clean, effortless privacy experience of [ishmael07/SideEye](https://github.com/ishmael07/SideEye) to native **Windows 11** in Rust.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Directional Frosted Sweep</h3>
+      A smooth <strong>Direct3D 11 + DirectComposition</strong> frosted glass blur sweeps across from the side you turn away from — keeping the half you're still glancing at crisp and readable (<em>Blur sweeps in as I turn</em>).
+    </td>
+    <td width="50%" valign="top">
+      <h3>Smart Passerby Filtering</h3>
+      Detects when someone walks up behind your screen, while filtering out tiny background faces, sideways walkers, and brief foot traffic using configurable <strong>proximity</strong>, <strong>3D gaze cone</strong>, and <strong>dwell delay</strong> controls.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Authorized Faces Only</h3>
+      Optionally enroll trusted profiles locally using <strong>MobileFaceNet</strong> embeddings. Unknown viewers lock the screen automatically, with a 3-frame grace buffer and instant <code>Ctrl+Alt+U</code> emergency unlock.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Walk-Away Lock &amp; Hardware Release</h3>
+      Blurs the full display when you step away, and completely releases your webcam hardware (LED turns off) when paused, minimized from protection, or when Windows locks (<code>Win+L</code>).
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Install
 
-Requires **Windows 11** (64-bit) with a webcam. Choose either the guided installer or the standalone portable `.exe`:
+Requires **Windows 11 (64-bit)** and a webcam. No accounts, no subscriptions, and zero external runtimes.
 
-### Option A: Windows Setup Wizard (Recommended)
-1. Download [`sideeye-setup.exe`](https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye-setup.exe).
-2. Double-click `sideeye-setup.exe` and pick how you want to use SideEye:
-   - **Regular Install (Recommended):** Installs to `%LOCALAPPDATA%\Programs\SideEye` (no Administrator prompt needed), adds Start Menu & optional Desktop shortcuts, optionally enables **Start with Windows**, and registers cleanly with **Windows Settings → Apps → Installed apps** so you can uninstall anytime.
-   - **Portable Install:** Extracts a single standalone `sideeye.exe` into any folder or USB drive you choose, with zero changes to Windows menus or registry.
+### Option A — Setup Wizard *(Recommended)*
 
-### Option B: Direct Portable `.exe`
-1. Download [`sideeye.exe`](https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye.exe).
-2. Move it to any permanent folder (for example `C:\Tools\SideEye\sideeye.exe`) and double-click to run.
-   - SideEye runs from the **system tray** (eye icon). Left-click the tray icon to open or restore the control window.
-   - Turn on **Start with Windows** inside the window if you want it to launch quietly in the tray at sign-in (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
-   - Built-in **Updates** panel checks GitHub Releases, displays **What's New**, verifies `SHA256SUMS.txt`, and updates in-place with one click (you can toggle **Check for updates on startup** off for strictly offline use).
+Download **[`sideeye-setup.exe`](https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye-setup.exe)** and choose how you'd like to install:
+
+- **Regular Install:** Installs per-user to `%LOCALAPPDATA%\Programs\SideEye` (no Administrator prompt), creates a **Start Menu** shortcut, optional **Desktop** shortcut, optional **Start with Windows**, and integrates cleanly into **Windows Settings → Apps → Installed apps** for one-click uninstalling.
+- **Portable Install:** Extracts a single standalone `sideeye.exe` into any folder or USB drive you choose — zero changes to menus, startup, or the registry.
+
+### Option B — Standalone Portable `.exe`
+
+Download **[`sideeye.exe`](https://github.com/DoctorKishor/SideEye-Windows/releases/latest/download/sideeye.exe)** directly, move it to any permanent folder (e.g. `C:\Tools\SideEye\sideeye.exe`), and double-click to launch into the system tray.
+
+- Built-in **Updates** notifies you inside the window with expandable **What's New** release notes, verifies downloads against `SHA256SUMS.txt`, and updates in one click. Turn off **Check for updates on startup** for strict offline use.
 
 > [!NOTE]
-> **SmartScreen notice on unsigned builds:** Until releases are code-signed via SignPath Foundation / WDSI clearance, Windows Defender SmartScreen may show *"Windows protected your PC"* on the first launch of a browser download. Click **More info → Run anyway** (or right-click `sideeye.exe` → **Properties → Unblock**).
+> **Windows Defender SmartScreen notice:** Before code-signing certificates / SignPath clearance are finalized, Windows may prompt *"Windows protected your PC"* on the first run of a newly downloaded `.exe`. Click **More info → Run anyway** (or right-click the file → **Properties → Unblock**). Every release includes verifiable hashes in `SHA256SUMS.txt`.
 
 ---
 
-## Use & Controls
+## Controls & Shortcuts
 
-| Action / Control | Default | Description |
+| Control / Shortcut | Default | What it does |
 |---|---|---|
-| **System tray icon (Left-click)** | — | Open, restore, or hide the SideEye window |
-| **System tray icon (Right-click)** | — | Quick menu: Pause/Resume, Recenter, Authorized Faces Only, Quit |
-| **Window close (`X`)** | — | Hides to the system tray (0 fps UI idle) while protection stays active |
-| **Recenter** | `Ctrl+Alt+C` | Look straight at your screen and press to adopt current pose |
-| **Pause / Release Camera** | `Ctrl+Alt+S` | Pauses protection and releases the webcam handle (LED turns off) |
-| **Emergency Unlock** | `Ctrl+Alt+U` | Immediately disables *Authorized faces only* and clears lockout |
-| **Shortcuts panel** | Click to record | Remap any of the 3 global shortcuts (`Esc` cancels recording) |
-| **Reset Defaults button** | — | Restores all toggles, sliders, and shortcuts (preserves enrolled faces) |
+| **Tray Icon (Left-click)** | — | Opens, restores, or hides the SideEye control window |
+| **Tray Icon (Right-click)** | — | Quick toggle for Pause/Resume, Recenter, Authorized Faces Only, Quit |
+| **Window Close (`X`)** | — | Hides to the tray (0 fps UI idle) while privacy protection keeps running |
+| **Recenter** | `Ctrl+Alt+C` | Adopts your current sitting angle immediately |
+| **Pause / Release Camera** | `Ctrl+Alt+S` | Pauses protection and releases the webcam handle |
+| **Emergency Unlock** | `Ctrl+Alt+U` | Immediately turns off *Authorized faces only* and clears lockout |
+| **Shortcuts Panel** | Click to record | Remap any global shortcut (`Esc` cancels recording) |
+| **Reset Defaults** | Footer button | Restores default toggles, sliders, and shortcuts (keeps enrolled faces) |
 
-SideEye calibrates automatically during the first second you face the screen, and slowly adapts to gradual posture shifts while you stay within your comfort zone.
+### Tuning Public-Space Sensitivity
 
-### Shoulder-Surf Sensitivity (Passerby Filtering)
+Expand **Shoulder-surf sensitivity** beneath *Someone else looks* to customize how busy environments are handled:
 
-Expand **Shoulder-surf sensitivity** under *Someone else looks* to tune public-space filtering:
-
-- **Min proximity (`0.5%` – `5.0%` of frame, default `Close ~1.8%`):** Ignores small distant background faces.
-- **Gaze angle cone (`±15°` – `±65°`, default `±32° Direct`):** Uses 3D head pose (`WHENet`) on close secondary faces; people walking past sideways or looking down at a phone are marked as muted gray `"Passerby"` boxes instead of triggering the shield.
-- **Dwell delay (`0.1s` – `2.5s`, default `0.8s Quick`):** Requires sustained presence within the gaze cone before blurring.
+- **Min proximity** (`0.5%` – `5.0%`, default `Close ~1.8% of frame`): Minimum face size required to trigger.
+- **Gaze angle cone** (`±15°` – `±65°`, default `±32° Direct`): Uses local 3D head pose (`WHENet`); sideways passersby render as muted gray `Passerby` boxes and won't blur your screen.
+- **Dwell delay** (`0.1s` – `2.5s`, default `0.8s Quick`): Time someone must remain looking inside the gaze cone before blurring.
 
 ---
 
-## Privacy
+## Privacy & Architecture
 
-- **100% on-device AI:** Runs embedded ONNX models locally on CPU (`YuNet` + `WHENet` + `MobileFaceNet` via ONNX Runtime).
-- **Zero telemetry or frame uploads:** Camera frames live briefly in RAM and are never written to disk or sent anywhere. Only optional read-only GitHub Releases API update checks are made (can be disabled anytime in **Updates**).
-- **Numeric face embeddings only:** Enrolled profiles save L2-normalized 128-D vectors in `%LOCALAPPDATA%\SideEye\authorized_faces.json` — never raw photos.
-- **Camera hardware release:** Pausing, locking Windows (`Win+L`), or system sleep stops Media Foundation capture cleanly so your webcam LED turns off.
-- **Self-excluding blur overlay:** Uses `WDA_EXCLUDEFROMCAPTURE` + DXGI Desktop Duplication so the blurred overlay itself never causes capture feedback.
+- **100% On-Device AI:** Runs embedded `YuNet` (`320x320` landmark-gated), `WHENet` 3D head pose, and `MobileFaceNet` embeddings strictly on local CPU via ONNX Runtime — zero frames ever touch disk or network.
+- **Numeric Face Profiles Only:** Enrolled profiles save L2-normalized vectors in `%LOCALAPPDATA%\SideEye\authorized_faces.json` — never photos.
+- **Self-Excluding Capture:** Uses `WDA_EXCLUDEFROMCAPTURE` + DXGI Desktop Duplication so the frosted overlay never feeds back into itself, with zero screen capture work performed when the shield is clear.
 
----
-
-## Architecture
-
-- [`crates/sideeye-core`](crates/sideeye-core): Pure, deterministic Rust state machine (`ShieldEngine`, `ShieldState`, 1-Euro & median-3 smoothing, comfort zone + hysteresis, auto-calibration, posture drift, passerby cone & dwell logic, directional smootherstep mask math) with unit & integration tests.
-- [`crates/sideeye-win`](crates/sideeye-win): Native Windows 11 application:
-  - Media Foundation (`640x480`) capture with adaptive cadence (`30 fps` active / `8 fps` centered idle)
-  - Embedded ONNX pipeline (`YuNet 320x320` + landmark-gated `WHENet` 3D pose + `MobileFaceNet` alignment/embeddings) with zero-arena CPU execution
-  - Per-monitor click-through D3D11 + DirectComposition Gaussian blur & Direct2D Shield Badge with zero-work idle cutoff
-  - DPI-aware resizable dark-mode Windows UI (`egui` + `egui-directx11`) + system tray + customizable `RegisterHotKey` manager + WinHTTP/CNG in-app GitHub Releases updater
-- [`crates/sideeye-setup`](crates/sideeye-setup): Dark-mode Windows setup & uninstaller wizard (`sideeye-setup.exe`) embedding `sideeye.exe` with **Regular Install** and **Portable Install** modes.
+| Crate | Purpose |
+|---|---|
+| [`crates/sideeye-core`](crates/sideeye-core) | Deterministic shield engine: 1-Euro & median-3 smoothing, comfort zone + hysteresis, auto-calibration, posture drift, passerby filtering, smootherstep directional mask math |
+| [`crates/sideeye-win`](crates/sideeye-win) | Native Windows 11 app: Media Foundation webcam, embedded ONNX pipeline, D3D11/DirectComposition frosted overlay, resizable dark `egui` UI, tray controller, `WinHTTP` + `BCrypt` updater |
+| [`crates/sideeye-setup`](crates/sideeye-setup) | Dark-mode Windows Setup & Uninstall wizard embedding `sideeye.exe` for **Regular** and **Portable** installs |
 
 ---
 
 ## Build from Source
 
-Requires the Rust toolchain (`msvc` target) and **Visual Studio Build Tools / Windows 11 SDK**:
+Requires the **Rust toolchain (`msvc`)** and **Visual Studio Build Tools / Windows 11 SDK**:
 
 ```powershell
-# Run all workspace unit & integration tests
+# Run full workspace unit & integration tests
 cargo test --workspace
 
-# Build standalone release app and setup wizard (build sideeye-win first)
+# Build release executable and Setup Wizard (build sideeye-win first)
 cargo build --release -p sideeye-win
 cargo build --release -p sideeye-setup
 # Outputs: target\release\sideeye.exe and target\release\sideeye-setup.exe
 ```
 
-Useful CLI flags during testing:
-
+Useful development flags for `sideeye.exe`:
 - `--popover` — open the control window immediately on launch
-- `--demo` — sweep the directional blur & shield states without accessing the camera
-- `--log` — append per-frame pose and shield level diagnostics to `%LOCALAPPDATA%\SideEye\SideEye.log`
+- `--demo` — replay a scripted 20-second sweep and intruder sequence
+- `--log` — write frame tracking metrics to `%LOCALAPPDATA%\SideEye\tracking.log`
 
 ---
 
-## Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(application in progress for official releases built strictly via GitHub Actions on GitHub-hosted runners)*. See [SECURITY.md](SECURITY.md) for verification and security reporting details.
-
----
-
-## Credits and License
-
-- Inspired by **[ishmael07/SideEye](https://github.com/ishmael07/SideEye)** (the original open-source macOS app by `@ishmael07` whose UX, state machine, and directional blur design served as the blueprint for this native Windows port).
-- Licensed under the **MIT License** — see [LICENSE](LICENSE).
-- Embedded ONNX models: `YuNet` (OpenCV Zoo), `WHENet` (3D head-pose estimation), and `MobileFaceNet` (Qualcomm AI Hub).
+<div align="center">
+  <sub>Inspired by <a href="https://github.com/ishmael07/SideEye">ishmael07/SideEye</a> &bull; Built for Windows 11 &bull; <a href="LICENSE">MIT License</a></sub>
+</div>

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=assets/sideeye-setup.ico");
+    println!("cargo:rerun-if-changed=assets/brand_64.rgba");
     println!("cargo:rerun-if-env-changed=SIDEEYE_BIN_PATH");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -31,6 +33,7 @@ fn main() {
 
     let mut res = winresource::WindowsResource::new();
     res.set_manifest_file("app.manifest");
+    res.set_icon("assets/sideeye-setup.ico");
     if let Err(e) = res.compile() {
         println!("cargo:warning=winresource skipped: {e}");
     }

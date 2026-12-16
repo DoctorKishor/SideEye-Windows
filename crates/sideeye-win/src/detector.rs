@@ -7,6 +7,7 @@ use ort::value::TensorRef;
 use sideeye_core::FaceSample;
 
 static YUNET_ONNX: &[u8] = include_bytes!("../assets/yunet.onnx");
+static MOBILEFACENET_ONNX: &[u8] = include_bytes!("../assets/mobilefacenet.onnx");
 
 const MIN_CONFIDENCE: f32 = 0.5;
 const NMS_IOU_THRESHOLD: f32 = 0.3;
@@ -14,6 +15,17 @@ const NMS_IOU_THRESHOLD: f32 = 0.3;
 // Both width and height must be multiples of 32 for YuNet's FPN stride-32 upsample layers.
 pub const ACTIVE_INPUT_SIZE: (usize, usize) = (320, 256);
 pub const RESTING_INPUT_SIZE: (usize, usize) = (160, 128);
+const EMBED_SIZE: usize = 112;
+
+/// Canonical ArcFace/MobileFaceNet 112x112 destination landmarks:
+/// right eye, left eye, nose tip, right mouth corner, left mouth corner.
+const ARCFACE_DST_112: [[f64; 2]; 5] = [
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+];
 
 /// Canonical 3D facial landmarks (head units normalized to inter-ocular distance = 1.0).
 /// Order matches YuNet keypoints: right eye, left eye, nose tip, right mouth, left mouth.
@@ -31,6 +43,8 @@ pub struct DetectedFace {
     pub sample: FaceSample,
     /// Normalized bounding box `[x, y, width, height]` with top-left origin in `[0.0, 1.0]`.
     pub box_norm: [f32; 4],
+    /// Normalized 5 facial keypoints `[x, y]` in `[0.0, 1.0]`: right eye, left eye, nose, right mouth, left mouth.
+    pub kps_norm: [[f32; 2]; 5],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,18 +60,15 @@ struct RawDetection {
 pub struct FaceDetector {
     _env: Environment,
     yunet: Session,
+    embedder: Session,
     active_tensor: Array4<f32>,
     resting_tensor: Array4<f32>,
+    embed_tensor: Array4<f32>,
 }
 
 impl FaceDetector {
-    pub fn new() -> Result<Self, String> {
-        let env = ort::init()
-            .with_name("sideeye")
-            .build()
-            .map_err(|e| format!("ort init failed: {e}"))?;
-
-        let yunet = Session::builder(&env)
+    fn build_cpu_session(env: &Environment, bytes: &[u8]) -> Result<Session, String> {
+        Session::builder(env)
             .map_err(|e| format!("ort session builder failed: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("ort opt level failed: {e}"))?
@@ -73,15 +84,64 @@ impl FaceDetector {
             .map_err(|e| format!("ort inter spinning failed: {e}"))?
             .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
             .map_err(|e| format!("ort CPU EP setup failed: {e}"))?
-            .commit_from_memory(YUNET_ONNX)
-            .map_err(|e| format!("ort commit_from_memory failed: {e}"))?;
+            .commit_from_memory(bytes)
+            .map_err(|e| format!("ort commit_from_memory failed: {e}"))
+    }
+
+    pub fn new() -> Result<Self, String> {
+        let env = ort::init()
+            .with_name("sideeye")
+            .build()
+            .map_err(|e| format!("ort init failed: {e}"))?;
+
+        let yunet = Self::build_cpu_session(&env, YUNET_ONNX)?;
+        let embedder = Self::build_cpu_session(&env, MOBILEFACENET_ONNX)?;
 
         Ok(Self {
             _env: env,
             yunet,
+            embedder,
             active_tensor: Array4::<f32>::zeros((1, 3, ACTIVE_INPUT_SIZE.1, ACTIVE_INPUT_SIZE.0)),
             resting_tensor: Array4::<f32>::zeros((1, 3, RESTING_INPUT_SIZE.1, RESTING_INPUT_SIZE.0)),
+            embed_tensor: Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE)),
         })
+    }
+
+    /// Aligns a face to 112x112 using its 5 normalized keypoints and returns an L2-normalized embedding.
+    pub fn embed_face(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        kps_norm: &[[f32; 2]; 5],
+    ) -> Result<Vec<f32>, String> {
+        if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
+            return Err("invalid image buffer for face embedding".to_string());
+        }
+        fill_aligned_face_112(
+            rgb,
+            width as usize,
+            height as usize,
+            kps_norm,
+            &mut self.embed_tensor,
+        );
+        let input_ref1 = TensorRef::from_array_view(&self.embed_tensor)
+            .map_err(|e| format!("mobilefacenet TensorRef error: {e}"))?;
+        let input_ref2 = TensorRef::from_array_view(&self.embed_tensor)
+            .map_err(|e| format!("mobilefacenet TensorRef2 error: {e}"))?;
+        let outputs = self
+            .embedder
+            .run(ort::inputs!["img1" => input_ref1, "img2" => input_ref2])
+            .map_err(|e| format!("mobilefacenet inference failed: {e}"))?;
+        let (_, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("mobilefacenet extract failed: {e}"))?;
+        if data.len() < 128 {
+            return Err(format!("unexpected embedding length: {}", data.len()));
+        }
+        let mut emb = data[..128].to_vec();
+        l2_normalize(&mut emb);
+        Ok(emb)
     }
 
     /// Detects faces in a tightly packed RGB24 image (`width * height * 3` bytes).
@@ -179,11 +239,18 @@ impl FaceDetector {
             let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
             let area = (nw * nh) as f64;
 
+            let mut kps_norm = [[0.0f32; 2]; 5];
+            for (i, slot) in kps_norm.iter_mut().enumerate() {
+                slot[0] = (det.kps[i][0] / src_w).clamp(0.0, 1.0);
+                slot[1] = (det.kps[i][1] / src_h).clamp(0.0, 1.0);
+            }
+
             // The 3D PnP solver already decouples roll from yaw and pitch, so `roll` is left at
             // `0.0` to avoid `ShieldEngine`'s Vision-specific roll-to-yaw compensation adding phantom yaw.
             detected.push(DetectedFace {
                 sample: FaceSample::new(yaw, pitch, area),
                 box_norm: [nx, ny, nw, nh],
+                kps_norm,
             });
         }
 
@@ -528,6 +595,129 @@ fn iou(a: &RawDetection, b: &RawDetection) -> f32 {
     inter / (area_a + area_b - inter).max(1e-6)
 }
 
+pub fn l2_normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// Computes a 2D similarity transform `[a, b, tx, ty]` mapping `src -> dst` via closed-form least squares:
+/// `dst_x = a * src_x - b * src_y + tx`, `dst_y = b * src_x + a * src_y + ty`.
+fn similarity_transform_2d(src: &[[f64; 2]; 5], dst: &[[f64; 2]; 5]) -> [f64; 4] {
+    let mut sx_mean = 0.0;
+    let mut sy_mean = 0.0;
+    let mut dx_mean = 0.0;
+    let mut dy_mean = 0.0;
+    for i in 0..5 {
+        sx_mean += src[i][0];
+        sy_mean += src[i][1];
+        dx_mean += dst[i][0];
+        dy_mean += dst[i][1];
+    }
+    sx_mean /= 5.0;
+    sy_mean /= 5.0;
+    dx_mean /= 5.0;
+    dy_mean /= 5.0;
+
+    let mut denom = 0.0;
+    let mut num_a = 0.0;
+    let mut num_b = 0.0;
+    for i in 0..5 {
+        let sx = src[i][0] - sx_mean;
+        let sy = src[i][1] - sy_mean;
+        let dx = dst[i][0] - dx_mean;
+        let dy = dst[i][1] - dy_mean;
+        denom += sx * sx + sy * sy;
+        num_a += sx * dx + sy * dy;
+        num_b += sx * dy - sy * dx;
+    }
+
+    if denom < 1e-8 {
+        return [1.0, 0.0, dx_mean - sx_mean, dy_mean - sy_mean];
+    }
+    let a = num_a / denom;
+    let b = num_b / denom;
+    let tx = dx_mean - (a * sx_mean - b * sy_mean);
+    let ty = dy_mean - (b * sx_mean + a * sy_mean);
+    [a, b, tx, ty]
+}
+
+fn fill_aligned_face_112(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    kps_norm: &[[f32; 2]; 5],
+    tensor: &mut Array4<f32>,
+) {
+    let mut src_pts = [[0.0f64; 2]; 5];
+    for i in 0..5 {
+        src_pts[i] = [
+            kps_norm[i][0] as f64 * src_w as f64,
+            kps_norm[i][1] as f64 * src_h as f64,
+        ];
+    }
+
+    let [a, b, tx, ty] = similarity_transform_2d(&src_pts, &ARCFACE_DST_112);
+    let det = (a * a + b * b).max(1e-8);
+    let inv_a = a / det;
+    let inv_b = b / det;
+
+    for dy in 0..EMBED_SIZE {
+        let vy = dy as f64 - ty;
+        for dx in 0..EMBED_SIZE {
+            let ux = dx as f64 - tx;
+            let sx = inv_a * ux + inv_b * vy;
+            let sy = -inv_b * ux + inv_a * vy;
+
+            if sx < 0.0 || sy < 0.0 || sx >= (src_w - 1) as f64 || sy >= (src_h - 1) as f64 {
+                tensor[[0, 0, dy, dx]] = 0.0;
+                tensor[[0, 1, dy, dx]] = 0.0;
+                tensor[[0, 2, dy, dx]] = 0.0;
+                continue;
+            }
+
+            let sx0 = sx.floor() as usize;
+            let sy0 = sy.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let fx = (sx - sx0 as f64) as f32;
+            let fy = (sy - sy0 as f64) as f32;
+
+            let i00 = (sy0 * src_w + sx0) * 3;
+            let i01 = (sy0 * src_w + sx1) * 3;
+            let i10 = (sy1 * src_w + sx0) * 3;
+            let i11 = (sy1 * src_w + sx1) * 3;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w01 = fx * (1.0 - fy);
+            let w10 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let r = rgb[i00] as f32 * w00
+                + rgb[i01] as f32 * w01
+                + rgb[i10] as f32 * w10
+                + rgb[i11] as f32 * w11;
+            let g = rgb[i00 + 1] as f32 * w00
+                + rgb[i01 + 1] as f32 * w01
+                + rgb[i10 + 1] as f32 * w10
+                + rgb[i11 + 1] as f32 * w11;
+            let bl = rgb[i00 + 2] as f32 * w00
+                + rgb[i01 + 2] as f32 * w01
+                + rgb[i10 + 2] as f32 * w10
+                + rgb[i11 + 2] as f32 * w11;
+
+            // Qualcomm AI Hub MobileFaceNet graph bakes normalize_image_torchvision internally,
+            // so its input expects RGB floats scaled to [0.0, 1.0].
+            tensor[[0, 0, dy, dx]] = r / 255.0;
+            tensor[[0, 1, dy, dx]] = g / 255.0;
+            tensor[[0, 2, dy, dx]] = bl / 255.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +736,66 @@ mod tests {
             .detect(&blank, 640, 480, true)
             .expect("160x120 detect failed");
         assert!(resting_faces.is_empty());
+    }
+
+    #[test]
+    fn mobilefacenet_loads_and_outputs_l2_normalized_embedding() {
+        let mut detector = FaceDetector::new().expect("models should load");
+        for (i, inp) in detector.embedder.inputs().iter().enumerate() {
+            println!("Embedder input[{i}]: {} {:?}", inp.name(), inp.dtype());
+        }
+        for (i, out) in detector.embedder.outputs().iter().enumerate() {
+            println!("Embedder output[{i}]: {} {:?}", out.name(), out.dtype());
+        }
+        let frame = vec![160u8; 640 * 480 * 3];
+        let kps = [
+            [0.42f32, 0.38],
+            [0.58, 0.38],
+            [0.50, 0.50],
+            [0.44, 0.62],
+            [0.56, 0.62],
+        ];
+        let emb = detector
+            .embed_face(&frame, 640, 480, &kps)
+            .expect("embed_face failed");
+        assert_eq!(emb.len(), 128);
+        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+
+        // Confirm batch independence: distinct frames produce distinct embeddings (cos < 0.999)
+        let mut frame2 = vec![40u8; 640 * 480 * 3];
+        for i in (0..frame2.len()).step_by(6) {
+            frame2[i] = 220;
+        }
+        let emb2 = detector
+            .embed_face(&frame2, 640, 480, &kps)
+            .expect("embed_face2 failed");
+        let sim: f32 = emb.iter().zip(emb2.iter()).map(|(a, b)| a * b).sum();
+        assert!(sim < 0.99, "expected distinct inputs to yield distinct embeddings, got {sim}");
+    }
+
+    #[test]
+    fn similarity_transform_recovers_rotation_scale_and_translation() {
+        let angle = 0.25f64;
+        let scale = 2.4f64;
+        let tx = 140.0;
+        let ty = 60.0;
+        let mut src = [[0.0f64; 2]; 5];
+        for i in 0..5 {
+            let x = ARCFACE_DST_112[i][0];
+            let y = ARCFACE_DST_112[i][1];
+            src[i] = [
+                scale * (angle.cos() * x - angle.sin() * y) + tx,
+                scale * (angle.sin() * x + angle.cos() * y) + ty,
+            ];
+        }
+        let [a, b, rtx, rty] = similarity_transform_2d(&src, &ARCFACE_DST_112);
+        for i in 0..5 {
+            let px = a * src[i][0] - b * src[i][1] + rtx;
+            let py = b * src[i][0] + a * src[i][1] + rty;
+            assert!((px - ARCFACE_DST_112[i][0]).abs() < 1e-6);
+            assert!((py - ARCFACE_DST_112[i][1]).abs() < 1e-6);
+        }
     }
 
     #[test]

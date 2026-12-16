@@ -5,10 +5,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 pub const HOTKEY_PAUSE_ID: i32 = 1;
 pub const HOTKEY_RECENTER_ID: i32 = 2;
+pub const HOTKEY_UNLOCK_ID: i32 = 3;
 
 /// Global hotkeys via Win32 `RegisterHotKey`:
 /// - `Ctrl+Alt+S`: toggle pause/enable
 /// - `Ctrl+Alt+C`: recenter head pose
+/// - `Ctrl+Alt+U`: emergency unlock (disables `authorized_faces_only` & clears intruder hold)
 pub struct HotKeys {
     hwnd: HWND,
     registered: Vec<i32>,
@@ -27,6 +29,9 @@ impl HotKeys {
             }
             if RegisterHotKey(Some(hwnd), HOTKEY_RECENTER_ID, mods, b'C' as u32).is_ok() {
                 keys.registered.push(HOTKEY_RECENTER_ID);
+            }
+            if RegisterHotKey(Some(hwnd), HOTKEY_UNLOCK_ID, mods, b'U' as u32).is_ok() {
+                keys.registered.push(HOTKEY_UNLOCK_ID);
             }
         }
         keys

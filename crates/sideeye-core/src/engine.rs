@@ -16,6 +16,7 @@ pub struct ShieldEngine {
     last_seen: Option<f64>,
     away_active: bool,
     away_level: f64,
+    unauthorized_primary: bool,
     intruder_since: Option<f64>,
     intruder_until: Option<f64>,
     calibration_samples: Vec<(f64, HeadPose)>,
@@ -50,6 +51,7 @@ impl ShieldEngine {
             last_seen: None,
             away_active: false,
             away_level: 0.0,
+            unauthorized_primary: false,
             intruder_since: None,
             intruder_until: None,
             calibration_samples: Vec::new(),
@@ -67,6 +69,18 @@ impl ShieldEngine {
         self.away_active = false;
         self.away_level = 0.0;
         self.away_sweep = None;
+    }
+
+    /// Flags that the primary viewer failed face authorization, triggering full-screen shield.
+    pub fn set_unauthorized_primary(&mut self, active: bool) {
+        self.unauthorized_primary = active;
+    }
+
+    /// Immediately clears any active intruder hold/confirmation and primary-face lockout.
+    pub fn clear_intruder_hold(&mut self) {
+        self.unauthorized_primary = false;
+        self.intruder_since = None;
+        self.intruder_until = None;
     }
 
     pub fn process(&mut self, faces: &[FaceSample], time: f64) -> ShieldOutput {
@@ -99,7 +113,7 @@ impl ShieldEngine {
             0.0
         };
 
-        let (level, reason) = if intruder {
+        let (level, reason) = if intruder || (self.unauthorized_primary && !faces.is_empty()) {
             (1.0, ShieldReason::Intruder)
         } else if absent {
             (1.0, ShieldReason::Absent)

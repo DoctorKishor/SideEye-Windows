@@ -1,5 +1,5 @@
 use sideeye_core::ShieldReason;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,7 @@ impl TrayStatus {
 pub enum TrayAction {
     TogglePopover,
     ToggleEnabled,
+    ToggleAuthorizedFaces(bool),
     Recenter,
     Quit,
 }
@@ -47,24 +48,34 @@ pub enum TrayAction {
 pub struct TrayController {
     tray: TrayIcon,
     current_status: TrayStatus,
+    item_auth: CheckMenuItem,
     id_toggle: MenuId,
     id_recenter: MenuId,
+    id_auth: MenuId,
     id_quit: MenuId,
 }
 
 impl TrayController {
-    pub fn new(initial: TrayStatus) -> Result<Self, String> {
+    pub fn new(initial: TrayStatus, initial_auth_only: bool) -> Result<Self, String> {
         let menu = Menu::new();
         let item_toggle = MenuItem::new("Pause / Resume (Ctrl+Alt+S)", true, None);
         let item_recenter = MenuItem::new("Recenter (Ctrl+Alt+C)", true, None);
+        let item_auth = CheckMenuItem::new(
+            "Authorized Faces Only (Ctrl+Alt+U off)",
+            true,
+            initial_auth_only,
+            None,
+        );
         let item_quit = MenuItem::new("Quit SideEye", true, None);
 
         let id_toggle = item_toggle.id().clone();
         let id_recenter = item_recenter.id().clone();
+        let id_auth = item_auth.id().clone();
         let id_quit = item_quit.id().clone();
 
         let _ = menu.append(&item_toggle);
         let _ = menu.append(&item_recenter);
+        let _ = menu.append(&item_auth);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
@@ -80,10 +91,16 @@ impl TrayController {
         Ok(Self {
             tray,
             current_status: initial,
+            item_auth,
             id_toggle,
             id_recenter,
+            id_auth,
             id_quit,
         })
+    }
+
+    pub fn set_authorized_faces_checked(&self, checked: bool) {
+        self.item_auth.set_checked(checked);
     }
 
     pub fn set_status(&mut self, status: TrayStatus) {
@@ -114,6 +131,8 @@ impl TrayController {
                 actions.push(TrayAction::ToggleEnabled);
             } else if event.id == self.id_recenter {
                 actions.push(TrayAction::Recenter);
+            } else if event.id == self.id_auth {
+                actions.push(TrayAction::ToggleAuthorizedFaces(self.item_auth.is_checked()));
             } else if event.id == self.id_quit {
                 actions.push(TrayAction::Quit);
             }
@@ -139,7 +158,6 @@ fn build_tray_icon(status: TrayStatus) -> Result<Icon, String> {
             let fx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
             let fy = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
 
-            // Almond eye SDF approximation: upper & lower circular arcs.
             let upper = ((fx * fx + (fy + 0.55) * (fy + 0.55)).sqrt() - 1.02).abs();
             let lower = ((fx * fx + (fy - 0.55) * (fy - 0.55)).sqrt() - 1.02).abs();
             let inside_eye = (fx * fx + (fy + 0.55) * (fy + 0.55)).sqrt() < 1.02
@@ -156,7 +174,6 @@ fn build_tray_icon(status: TrayStatus) -> Result<Icon, String> {
                 }
             }
 
-            // Pupil + status iris dot
             let r_pupil = (fx * fx + fy * fy).sqrt();
             if inside_eye && r_pupil < 0.34 {
                 let p_a = ((0.34 - r_pupil) / 0.08).clamp(0.0, 1.0);
@@ -166,7 +183,6 @@ fn build_tray_icon(status: TrayStatus) -> Result<Icon, String> {
                 color = if r_pupil < 0.16 { accent } else { fg };
             }
 
-            // Diagonal slash for Paused / NoCamera
             if slashed {
                 let d_slash = ((fx + fy) * std::f32::consts::FRAC_1_SQRT_2).abs();
                 if (fx * fx + fy * fy).sqrt() < 0.92 && d_slash < 0.095 {

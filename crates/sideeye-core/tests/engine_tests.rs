@@ -510,3 +510,37 @@ fn non_monotonic_timestamp_does_not_panic_or_corrupt_filter() {
     assert_eq!(out2.level, 0.0);
     assert!(!out2.yaw_offset.unwrap().is_nan());
 }
+
+#[test]
+fn unauthorized_primary_shields_immediately_and_unlocks_on_clear() {
+    let mut e = calibrated();
+    let mut t = 0.0;
+    run(&mut e, &mut t, &[me(0.0, 0.0)], 0.5);
+
+    e.set_unauthorized_primary(true);
+    t += 1.0 / FPS;
+    let locked = e.process(&[me(0.0, 0.0)], t);
+    assert_eq!(locked.level, 1.0);
+    assert_eq!(locked.reason, ShieldReason::Intruder);
+    assert!(locked.sweep_toward.is_none());
+
+    e.set_unauthorized_primary(false);
+    t += 1.0 / FPS;
+    let unlocked = e.process(&[me(0.0, 0.0)], t);
+    assert_eq!(unlocked.level, 0.0);
+    assert_eq!(unlocked.reason, ShieldReason::None);
+}
+
+#[test]
+fn clear_intruder_hold_drops_active_hold_immediately() {
+    let mut e = calibrated();
+    let mut t = 0.0;
+    let locked = run(&mut e, &mut t, &[me(0.0, 0.0), lurker()], 0.5);
+    assert_eq!(locked.reason, ShieldReason::Intruder);
+
+    e.clear_intruder_hold();
+    t += 1.0 / FPS;
+    let cleared = e.process(&[me(0.0, 0.0)], t);
+    assert_eq!(cleared.level, 0.0);
+    assert_eq!(cleared.reason, ShieldReason::None);
+}

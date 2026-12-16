@@ -123,6 +123,11 @@ impl PopoverWindow {
         self.visible
     }
 
+    pub fn has_pending_input(&self) -> bool {
+        let s = self.shared.borrow();
+        !s.events.is_empty() || s.deactivated
+    }
+
     pub fn toggle(&mut self) {
         if self.visible {
             self.hide();

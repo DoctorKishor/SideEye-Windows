@@ -50,6 +50,7 @@ const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
 const ENROLL_TARGET_SAMPLES: usize = 5;
 const MISMATCH_LOCK_STRIKES: u8 = 3;
 
+#[derive(Default)]
 struct WorkerFlags {
     fast_tracking: Arc<AtomicBool>,
     popover_visible: Arc<AtomicBool>,
@@ -381,10 +382,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         time_secs,
                     } => {
                         // Zero-profile failsafe check
-                        if settings.authorized_faces_only
-                            && enrolled_faces.is_empty()
-                            && enrollment.is_none()
-                        {
+                        if should_revert_empty_auth(&settings, &enrolled_faces, &enrollment) {
                             settings.authorized_faces_only = false;
                             settings.save();
                             tray.set_authorized_faces_checked(false);
@@ -392,29 +390,16 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         }
 
                         // Handle enrollment capture samples
-                        if let (Some(emb), Some(col)) = (enroll_embedding, enrollment.as_mut()) {
-                            col.samples.push(emb);
-                            popover_needs_repaint = true;
-                            if col.samples.len() >= ENROLL_TARGET_SAMPLES {
-                                let dim = col.samples[0].len();
-                                let mut avg = vec![0.0f32; dim];
-                                for s in &col.samples {
-                                    for (a, &b) in avg.iter_mut().zip(s.iter()) {
-                                        *a += b;
-                                    }
-                                }
-                                let n = col.samples.len() as f32;
-                                for v in &mut avg {
-                                    *v /= n;
-                                }
-                                l2_normalize(&mut avg);
-                                enrolled_faces.push(EnrolledFace {
-                                    id: next_face_id(&enrolled_faces),
-                                    label: col.label.clone(),
-                                    embedding: avg,
-                                });
+                        if let Some(emb) = enroll_embedding {
+                            if enrollment.is_some() {
+                                popover_needs_repaint = true;
+                            }
+                            if process_enrollment_sample(
+                                &mut enrolled_faces,
+                                &mut enrollment,
+                                emb,
+                            ) {
                                 save_enrolled_faces(&enrolled_faces);
-                                enrollment = None;
                                 flags.enrolling.store(false, Ordering::Relaxed);
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
@@ -752,6 +737,47 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     }
 
     Ok(())
+}
+
+fn should_revert_empty_auth(
+    settings: &Settings,
+    enrolled_faces: &[EnrolledFace],
+    enrollment: &Option<EnrollmentCollector>,
+) -> bool {
+    settings.authorized_faces_only && enrolled_faces.is_empty() && enrollment.is_none()
+}
+
+fn process_enrollment_sample(
+    enrolled_faces: &mut Vec<EnrolledFace>,
+    enrollment: &mut Option<EnrollmentCollector>,
+    emb: Vec<f32>,
+) -> bool {
+    let Some(col) = enrollment.as_mut() else {
+        return false;
+    };
+    col.samples.push(emb);
+    if col.samples.len() < ENROLL_TARGET_SAMPLES {
+        return false;
+    }
+    let dim = col.samples[0].len();
+    let mut avg = vec![0.0f32; dim];
+    for s in &col.samples {
+        for (a, &b) in avg.iter_mut().zip(s.iter()) {
+            *a += b;
+        }
+    }
+    let n = col.samples.len() as f32;
+    for v in &mut avg {
+        *v /= n;
+    }
+    l2_normalize(&mut avg);
+    enrolled_faces.push(EnrolledFace {
+        id: next_face_id(enrolled_faces),
+        label: col.label.clone(),
+        embedding: avg,
+    });
+    *enrollment = None;
+    true
 }
 
 fn start_enrollment(
@@ -1128,5 +1154,43 @@ unsafe extern "system" fn coord_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_completes_5_samples_and_keeps_authorized_faces_enabled() {
+        let mut settings = Settings::default();
+        let mut enrolled_faces: Vec<EnrolledFace> = Vec::new();
+        let mut enrollment: Option<EnrollmentCollector> = None;
+        let flags = Arc::new(WorkerFlags::default());
+
+        // Simulating the fixed toggle flow: settings turns true and start_enrollment starts.
+        settings.authorized_faces_only = true;
+        start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+        assert!(flags.enrolling.load(Ordering::Relaxed));
+        assert!(
+            !should_revert_empty_auth(&settings, &enrolled_faces, &enrollment),
+            "should not revert authorized_faces_only while enrollment is active"
+        );
+
+        for _ in 0..(ENROLL_TARGET_SAMPLES - 1) {
+            let mut sample = vec![0.0f32; 128];
+            sample[0] = 1.0;
+            assert!(!process_enrollment_sample(&mut enrolled_faces, &mut enrollment, sample));
+            assert!(!should_revert_empty_auth(&settings, &enrolled_faces, &enrollment));
+        }
+
+        let mut last_sample = vec![0.0f32; 128];
+        last_sample[0] = 1.0;
+        assert!(process_enrollment_sample(&mut enrolled_faces, &mut enrollment, last_sample));
+        assert!(enrollment.is_none());
+        assert_eq!(enrolled_faces.len(), 1);
+        assert_eq!(enrolled_faces[0].label, "Face 1");
+        assert!(!should_revert_empty_auth(&settings, &enrolled_faces, &enrollment));
+        assert!(settings.authorized_faces_only);
     }
 }

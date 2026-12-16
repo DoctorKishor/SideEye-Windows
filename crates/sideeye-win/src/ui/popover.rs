@@ -52,6 +52,7 @@ use crate::settings::{
     EnrolledFace, HotkeyBinding, Settings, MOD_FLAG_ALT, MOD_FLAG_CTRL, MOD_FLAG_SHIFT,
     MOD_FLAG_WIN,
 };
+use crate::updater::{ReleaseInfo, CURRENT_VERSION, RELEASES_PAGE_URL};
 
 const DEFAULT_LOGICAL_WIDTH: f32 = 360.0;
 const DEFAULT_LOGICAL_HEIGHT: f32 = 640.0;
@@ -87,6 +88,28 @@ struct RawKeyPress {
     modifiers: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateUiState {
+    pub status: UpdateStatus,
+    pub dismissed_tag: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct PopoverActions {
     pub settings_changed: bool,
@@ -100,6 +123,9 @@ pub struct PopoverActions {
     pub faces_renamed: bool,
     pub hotkey_recording_active: Option<bool>,
     pub hotkeys_changed: bool,
+    pub check_updates: bool,
+    pub start_update: bool,
+    pub dismiss_update: bool,
     pub reset_defaults: bool,
     pub recenter: bool,
     pub quit: bool,
@@ -116,6 +142,7 @@ struct RenderSnapshot {
     enroll_notice: Option<String>,
     camera_status: CameraStatus,
     auth_locked: bool,
+    update_state: UpdateUiState,
 }
 
 #[derive(Default)]
@@ -420,6 +447,7 @@ impl PopoverWindow {
         enroll_notice: Option<&str>,
         camera_status: &CameraStatus,
         auth_locked: bool,
+        update_state: &UpdateUiState,
     ) -> PopoverActions {
         let mut actions = PopoverActions::default();
         if let Some(msg) = self.sync_window_state() {
@@ -496,6 +524,7 @@ impl PopoverWindow {
             enroll_notice: enroll_notice.map(str::to_string),
             camera_status: camera_status.clone(),
             auth_locked,
+            update_state: update_state.clone(),
         });
         let inner_w = (self.current_logical_width - 28.0).max(260.0);
 
@@ -522,6 +551,7 @@ impl PopoverWindow {
                             auth_locked,
                             cam_tex_id,
                             &mut self.recording_hotkey,
+                            update_state,
                         );
                     });
                 });
@@ -615,6 +645,7 @@ impl PopoverWindow {
                             snap.auth_locked,
                             cam_tex_id,
                             &mut recording,
+                            &snap.update_state,
                         );
                     });
                 });
@@ -638,6 +669,7 @@ fn draw_popover_ui(
     auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
     recording_hotkey: &mut Option<HotkeySlot>,
+    update_state: &UpdateUiState,
 ) -> PopoverActions {
     let mut actions = PopoverActions::default();
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
@@ -665,6 +697,8 @@ fn draw_popover_ui(
             }
         });
     });
+
+    draw_update_banner(ui, update_state, &mut actions);
 
     // 2. Camera preview or denied state
     if matches!(camera_status, CameraStatus::Unavailable(_)) && settings.enabled {
@@ -827,6 +861,20 @@ fn draw_popover_ui(
     .default_open(false)
     .show(ui, |ui| {
         draw_shortcuts_panel(ui, settings, recording_hotkey);
+    });
+
+    let updates_title = match &update_state.status {
+        UpdateStatus::Available(info) => format!("Updates (v{} available)", info.version),
+        _ => "Updates".to_string(),
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(updates_title)
+            .size(11.5)
+            .color(Color32::from_rgb(200, 200, 206)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        draw_updates_panel(ui, settings, update_state, &mut actions);
     });
 
     ui.separator();
@@ -1495,8 +1543,12 @@ fn configure_dark_theme(ctx: &Context) {
 }
 
 fn open_camera_privacy_settings() {
+    open_shell_target("ms-settings:privacy-webcam");
+}
+
+fn open_shell_target(target_url: &str) {
     let verb = to_wide("open");
-    let target = to_wide("ms-settings:privacy-webcam");
+    let target = to_wide(target_url);
     unsafe {
         ShellExecuteW(
             None,
@@ -1507,6 +1559,197 @@ fn open_camera_privacy_settings() {
             SW_SHOW,
         );
     }
+}
+
+fn draw_update_banner(
+    ui: &mut egui::Ui,
+    update_state: &UpdateUiState,
+    actions: &mut PopoverActions,
+) {
+    let banner_w = ui.available_width().max(240.0);
+    match &update_state.status {
+        UpdateStatus::Available(info)
+            if update_state.dismissed_tag.as_deref() != Some(info.tag.as_str()) =>
+        {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 48, 70))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(64, 136, 224)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width((banner_w - 22.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Update available: v{}", info.version))
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Later").clicked() {
+                                actions.dismiss_update = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Update Now").color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(46, 125, 220)),
+                                )
+                                .clicked()
+                            {
+                                actions.start_update = true;
+                            }
+                        });
+                    });
+                    if !info.notes.is_empty() {
+                        egui::CollapsingHeader::new(
+                            RichText::new("What's New")
+                                .size(11.0)
+                                .color(Color32::from_rgb(185, 212, 245)),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&info.notes)
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(220, 225, 232)),
+                            );
+                        });
+                    }
+                });
+        }
+        UpdateStatus::Downloading {
+            info,
+            downloaded,
+            total,
+        } => {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 48, 70))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(64, 136, 224)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width((banner_w - 22.0).max(200.0));
+                    let dl_mb = *downloaded as f64 / 1_048_576.0;
+                    let (frac, text) = match total {
+                        Some(tot) if *tot > 0 => {
+                            let f = (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0);
+                            let tot_mb = *tot as f64 / 1_048_576.0;
+                            (
+                                f,
+                                format!("Downloading v{}... {dl_mb:.1} / {tot_mb:.1} MB", info.version),
+                            )
+                        }
+                        _ => (0.25, format!("Downloading v{}... {dl_mb:.1} MB", info.version)),
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(text));
+                });
+        }
+        UpdateStatus::Installing(ver) => {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 58, 44))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(52, 199, 89)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width((banner_w - 22.0).max(200.0));
+                    ui.label(
+                        RichText::new(format!("Installing v{ver} and restarting SideEye..."))
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                });
+        }
+        _ => {}
+    }
+}
+
+fn draw_updates_panel(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    update_state: &UpdateUiState,
+    actions: &mut PopoverActions,
+) {
+    let panel_w = (ui.available_width() - 16.0).max(220.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgb(38, 38, 42))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(panel_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+            if trigger_row(
+                ui,
+                "Check for updates on startup",
+                &mut settings.auto_check_updates,
+                Some("Automatically checks GitHub Releases when SideEye opens. Turn off for offline use."),
+            ) {
+                actions.settings_changed = true;
+            }
+
+            ui.label(
+                RichText::new(format!("Installed version: v{CURRENT_VERSION}"))
+                    .size(10.5)
+                    .color(Color32::from_rgb(174, 174, 180)),
+            );
+
+            match &update_state.status {
+                UpdateStatus::Checking => {
+                    ui.label(
+                        RichText::new("Checking GitHub Releases...")
+                            .size(10.5)
+                            .color(Color32::from_rgb(140, 195, 255)),
+                    );
+                }
+                UpdateStatus::UpToDate => {
+                    ui.label(
+                        RichText::new("You are on the latest version.")
+                            .size(10.5)
+                            .color(Color32::from_rgb(52, 199, 89)),
+                    );
+                }
+                UpdateStatus::Available(info) => {
+                    ui.label(
+                        RichText::new(format!("New version ready: v{}", info.version))
+                            .size(10.5)
+                            .color(Color32::from_rgb(140, 195, 255)),
+                    );
+                }
+                UpdateStatus::Error(err) => {
+                    ui.label(
+                        RichText::new(format!("Update check failed: {err}"))
+                            .size(10.0)
+                            .color(Color32::from_rgb(255, 110, 100)),
+                    );
+                }
+                _ => {}
+            }
+
+            ui.horizontal(|ui| {
+                if !matches!(
+                    update_state.status,
+                    UpdateStatus::Checking
+                        | UpdateStatus::Downloading { .. }
+                        | UpdateStatus::Installing(_)
+                ) && ui.small_button("Check for Updates").clicked()
+                {
+                    actions.check_updates = true;
+                }
+                if let UpdateStatus::Available(info) = &update_state.status {
+                    if ui.small_button("Update Now").clicked() {
+                        actions.start_update = true;
+                    }
+                    if ui.small_button("Release Notes").clicked() {
+                        open_shell_target(&info.html_url);
+                    }
+                } else if ui.small_button("GitHub Releases").clicked() {
+                    open_shell_target(RELEASES_PAGE_URL);
+                }
+            });
+        });
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -1926,6 +2169,20 @@ mod tests {
     use super::*;
     use sideeye_core::ShieldOutput;
 
+    fn find_label_y(shape: &egui::epaint::Shape, needle: &str) -> Option<f32> {
+        match shape {
+            egui::epaint::Shape::Text(ts) => {
+                if ts.galley.text() == needle {
+                    Some(ts.pos.y + 8.0)
+                } else {
+                    None
+                }
+            }
+            egui::epaint::Shape::Vec(vec) => vec.iter().find_map(|s| find_label_y(s, needle)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn clicking_authorized_faces_toggle_reports_actions_and_resizes_cleanly() {
         let mut pop = PopoverWindow::new(Instant::now()).expect("popover init");
@@ -1938,23 +2195,6 @@ mod tests {
         let output = ShieldOutput::CLEAR;
 
         let initial_phys_h = pop.current_phys_size.1;
-
-        // First render to establish layout and locate the "Authorized faces only" toggle row.
-        fn find_label_y(shape: &egui::epaint::Shape, needle: &str) -> Option<f32> {
-            match shape {
-                egui::epaint::Shape::Text(ts) => {
-                    if ts.galley.text() == needle {
-                        Some(ts.pos.y + 8.0)
-                    } else {
-                        None
-                    }
-                }
-                egui::epaint::Shape::Vec(vec) => {
-                    vec.iter().find_map(|s| find_label_y(s, needle))
-                }
-                _ => None,
-            }
-        }
 
         let mut raw_probe = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -1994,6 +2234,7 @@ mod tests {
                                 false,
                                 None,
                                 &mut None,
+                                &UpdateUiState::default(),
                             );
                         });
                     });
@@ -2016,6 +2257,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert!(
             (pop.egui_ctx.pixels_per_point() - pop.dpi_scale).abs() < 1e-4,
@@ -2045,6 +2287,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         {
             let mut s = pop.shared.borrow_mut();
@@ -2065,6 +2308,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert!(
             settings.authorized_faces_only,
@@ -2152,6 +2396,7 @@ mod tests {
             Some("Already enrolled as Kishor"),
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert_eq!(pop.current_phys_size, (new_w, new_h));
         assert!(pop.current_phys_size.1 > initial_phys_h || pop.current_phys_size.1 >= 300);
@@ -2187,6 +2432,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert!(hk_actions.hotkeys_changed);
         assert_eq!(hk_actions.hotkey_recording_active, Some(false));
@@ -2208,6 +2454,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert!(!esc_actions.hotkeys_changed);
         assert_eq!(esc_actions.hotkey_recording_active, Some(false));
@@ -2241,6 +2488,7 @@ mod tests {
             None,
             &CameraStatus::Active,
             false,
+            &UpdateUiState::default(),
         );
         assert!(pop.cached_snapshot.is_some());
 
@@ -2251,5 +2499,144 @@ mod tests {
         pop.render_cached_snapshot();
         assert_eq!(pop.current_phys_size, (new_w, new_h));
         assert!(pop.rtv.is_some());
+    }
+
+    #[test]
+    fn update_banner_renders_whats_new_and_triggers_actions() {
+        let mut pop = PopoverWindow::new(Instant::now()).expect("popover init");
+        pop.show();
+        let mut settings = Settings::default();
+        let mut enrolled = Vec::new();
+        let output = ShieldOutput::CLEAR;
+        let info = crate::updater::ReleaseInfo {
+            tag: "v0.2.0".to_string(),
+            version: "0.2.0".to_string(),
+            notes: "- Fixed live resize\n- Added Windows installer".to_string(),
+            html_url: "https://github.com/DoctorKishor/SideEye-Windows/releases/tag/v0.2.0"
+                .to_string(),
+            exe_url: "https://example.com/sideeye.exe".to_string(),
+            exe_size: Some(25_000_000),
+            sums_url: None,
+        };
+        let update_ui = UpdateUiState {
+            status: UpdateStatus::Available(info),
+            dismissed_tag: None,
+        };
+
+        let mut btn_center = None;
+        let probe = pop.egui_ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(28, 28, 30))
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.set_width(DEFAULT_LOGICAL_WIDTH - 28.0);
+                            let _ = draw_popover_ui(
+                                ui,
+                                &mut settings.clone(),
+                                &output,
+                                &[],
+                                &[],
+                                &mut enrolled.clone(),
+                                &EnrollmentProgress::default(),
+                                None,
+                                &CameraStatus::Active,
+                                false,
+                                None,
+                                &mut None,
+                                &update_ui,
+                            );
+                        });
+                    });
+            },
+        );
+        fn find_rect_center(shape: &egui::epaint::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text() == needle {
+                        Some(ts.pos + Vec2::new(14.0, 6.0))
+                    } else {
+                        None
+                    }
+                }
+                egui::epaint::Shape::Vec(vec) => vec.iter().find_map(|s| find_rect_center(s, needle)),
+                _ => None,
+            }
+        }
+        for cs in &probe.shapes {
+            if let Some(c) = find_rect_center(&cs.shape, "Update Now") {
+                btn_center = Some(c);
+            }
+        }
+        let click_pos = btn_center.expect("Update Now button should render in banner");
+
+        let _ = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            None,
+            &CameraStatus::Active,
+            false,
+            &update_ui,
+        );
+        {
+            let mut s = pop.shared.borrow_mut();
+            s.events.push(Event::PointerMoved(click_pos));
+            s.events.push(Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let press = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            None,
+            &CameraStatus::Active,
+            false,
+            &update_ui,
+        );
+        {
+            let mut s = pop.shared.borrow_mut();
+            s.events.push(Event::PointerButton {
+                pos: click_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let release = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            None,
+            &CameraStatus::Active,
+            false,
+            &update_ui,
+        );
+        assert!(press.start_update || release.start_update);
+        assert!(!release.check_updates);
     }
 }

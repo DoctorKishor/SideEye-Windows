@@ -1098,6 +1098,16 @@ name = "sideeye-core"
 version = "0.1.0"
 
 [[package]]
+name = "sideeye-setup"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-directx11",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "sideeye-win"
 version = "0.1.0"
 dependencies = [

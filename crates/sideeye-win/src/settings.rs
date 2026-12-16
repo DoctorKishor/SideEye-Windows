@@ -138,6 +138,8 @@ pub struct Settings {
     pub multi_monitor: bool,
     /// Launch SideEye automatically on Windows sign-in.
     pub start_with_windows: bool,
+    /// Silently check GitHub Releases for newer versions when SideEye opens.
+    pub auto_check_updates: bool,
     /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
     pub authorized_faces_only: bool,
     /// Cosine similarity threshold (`0.30..=0.65`) for authorized face matching.
@@ -169,6 +171,7 @@ impl Default for Settings {
             blur_strength: 48.0,
             multi_monitor: true,
             start_with_windows: false,
+            auto_check_updates: true,
             authorized_faces_only: false,
             face_similarity_threshold: 0.42,
             intruder_min_area: 0.018,
@@ -418,6 +421,8 @@ mod tests {
         assert_eq!(s.intruder_min_area, 0.018);
         assert_eq!(s.intruder_max_gaze_deg, 32.0);
         assert_eq!(s.intruder_confirm_secs, 0.8);
+        assert!(!s.start_with_windows);
+        assert!(s.auto_check_updates);
         assert_eq!(s.hotkey_recenter.label, "Ctrl+Alt+C");
         assert_eq!(s.hotkey_pause.label, "Ctrl+Alt+S");
         assert_eq!(s.hotkey_unlock.label, "Ctrl+Alt+U");

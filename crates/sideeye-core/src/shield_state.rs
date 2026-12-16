@@ -52,6 +52,10 @@ impl ShieldState {
         self.coverage * self.strength
     }
 
+    pub fn target_hiddenness(&self) -> f64 {
+        self.target_coverage * self.target_strength
+    }
+
     pub fn coverage(&self) -> f64 {
         self.coverage
     }

@@ -70,12 +70,18 @@ impl ShieldOverlayController {
         self.state.hiddenness()
     }
 
+    pub fn target_hiddenness(&self) -> f64 {
+        self.state.target_hiddenness()
+    }
+
     pub fn is_animating(&self) -> bool {
         self.state.is_animating()
     }
 
     pub fn is_clear(&self) -> bool {
-        !self.state.is_animating() && self.state.hiddenness() < 0.004
+        self.state.target_hiddenness() <= 0.0
+            && !self.state.is_animating()
+            && self.state.hiddenness() < 0.004
     }
 
     pub fn set_multi_monitor(&mut self, enabled: bool) {
@@ -105,13 +111,15 @@ impl ShieldOverlayController {
     }
 
     pub fn tick(&mut self) {
-        if !self.state.is_animating() {
+        if self.is_clear() {
             return;
         }
-        let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f64().min(0.1);
-        self.last_tick = now;
-        self.state.tick(dt);
+        if self.state.is_animating() {
+            let now = Instant::now();
+            let dt = (now - self.last_tick).as_secs_f64().min(0.1);
+            self.last_tick = now;
+            self.state.tick(dt);
+        }
         self.apply();
     }
 
@@ -134,8 +142,7 @@ impl ShieldOverlayController {
     }
 
     fn apply(&mut self) {
-        let hiddenness = self.state.hiddenness();
-        if hiddenness <= 0.0 || (hiddenness < 0.004 && !self.state.is_animating()) {
+        if self.is_clear() {
             for s in &mut self.surfaces {
                 if s.visible {
                     unsafe {

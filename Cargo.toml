@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sideeye-core", "crates/sideeye-win"]
+members = ["crates/sideeye-core", "crates/sideeye-win", "crates/sideeye-setup"]
 resolver = "2"
 
 [workspace.package]

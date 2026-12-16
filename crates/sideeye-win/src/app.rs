@@ -239,6 +239,19 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 break;
             }
 
+            if let Some(recording_active) = popover.sync_window_state() {
+                if !recording_active {
+                    hotkeys.reregister(
+                        &settings.hotkey_pause,
+                        &settings.hotkey_recenter,
+                        &settings.hotkey_unlock,
+                    );
+                }
+            }
+            flags
+                .popover_visible
+                .store(popover.is_visible(), Ordering::Relaxed);
+
             if coord_events.display_changed {
                 coord_events.display_changed = false;
                 overlay.rebuild_monitors();

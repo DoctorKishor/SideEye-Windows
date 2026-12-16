@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod detector;
 pub mod hotkeys;
+pub mod overlay;
 pub mod settings;
 
 fn main() {}

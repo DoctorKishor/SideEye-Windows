@@ -11,9 +11,7 @@ use egui_directx11::{split_output, Renderer};
 use sideeye_core::{ShieldOutput, ShieldReason};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -42,16 +40,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::camera::CameraStatus;
 use crate::detector::DetectedFace;
-use crate::settings::Settings;
+use crate::settings::{EnrolledFace, Settings};
 
 const LOGICAL_WIDTH: f32 = 320.0;
-const LOGICAL_HEIGHT: f32 = 574.0;
+const BASE_LOGICAL_HEIGHT: f32 = 594.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FaceAuthTag {
+    Unchecked,
+    Authorized { label: String, score: f32 },
+    Unknown { score: f32 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnrollmentProgress {
+    pub active: bool,
+    pub label: String,
+    pub collected: usize,
+    pub target: usize,
+}
 
 #[derive(Debug, Default)]
 pub struct PopoverActions {
     pub settings_changed: bool,
     pub multi_monitor_changed: bool,
     pub autostart_changed: bool,
+    pub auth_toggled: Option<bool>,
+    pub start_enrollment: bool,
+    pub cancel_enrollment: bool,
+    pub remove_face_id: Option<u64>,
+    pub clear_all_faces: bool,
+    pub faces_renamed: bool,
     pub recenter: bool,
     pub quit: bool,
 }
@@ -64,10 +83,10 @@ struct SharedInput {
 
 pub struct PopoverWindow {
     hwnd: HWND,
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
-    rtv: ID3D11RenderTargetView,
+    rtv: Option<ID3D11RenderTargetView>,
     egui_ctx: Context,
     renderer: Renderer,
     shared: Rc<RefCell<SharedInput>>,
@@ -75,6 +94,8 @@ pub struct PopoverWindow {
     shown_at: Instant,
     start_instant: Instant,
     dpi_scale: f32,
+    current_phys_size: (u32, u32),
+    current_logical_height: f32,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
 }
@@ -93,7 +114,7 @@ impl PopoverWindow {
         let hwnd = create_popover_hwnd(Rc::clone(&shared))?;
         let dpi_scale = unsafe { (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0) };
         let phys_w = (LOGICAL_WIDTH * dpi_scale).round() as u32;
-        let phys_h = (LOGICAL_HEIGHT * dpi_scale).round() as u32;
+        let phys_h = (BASE_LOGICAL_HEIGHT * dpi_scale).round() as u32;
 
         let (device, context, swap_chain, rtv) = create_d3d_for_hwnd(hwnd, phys_w, phys_h)?;
         let renderer =
@@ -103,10 +124,10 @@ impl PopoverWindow {
 
         Ok(Self {
             hwnd,
-            _device: device,
+            device,
             context,
             swap_chain,
-            rtv,
+            rtv: Some(rtv),
             egui_ctx,
             renderer,
             shared,
@@ -114,6 +135,8 @@ impl PopoverWindow {
             shown_at: Instant::now(),
             start_instant,
             dpi_scale,
+            current_phys_size: (phys_w, phys_h),
+            current_logical_height: BASE_LOGICAL_HEIGHT,
             camera_tex: None,
             mirrored_buf: Vec::new(),
         })
@@ -138,32 +161,7 @@ impl PopoverWindow {
 
     pub fn show(&mut self) {
         self.dpi_scale = unsafe { (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0) };
-        let phys_w = (LOGICAL_WIDTH * self.dpi_scale).round() as i32;
-        let phys_h = (LOGICAL_HEIGHT * self.dpi_scale).round() as i32;
-        let margin = (12.0 * self.dpi_scale).round() as i32;
-
-        let mut work = RECT::default();
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut _),
-                Default::default(),
-            );
-            let x = (work.right - phys_w - margin).max(work.left + margin);
-            let y = (work.bottom - phys_h - margin).max(work.top + margin);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                phys_w,
-                phys_h,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-        }
+        self.position_above_tray(self.current_logical_height, true);
 
         let mut s = self.shared.borrow_mut();
         s.deactivated = false;
@@ -182,6 +180,72 @@ impl PopoverWindow {
         self.visible = false;
     }
 
+    fn position_above_tray(&mut self, logical_h: f32, activate: bool) {
+        let mut work = RECT::default();
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                Default::default(),
+            );
+        }
+        let margin = (12.0 * self.dpi_scale).round() as i32;
+        let max_phys_h = ((work.bottom - work.top) - margin * 2).max(300);
+        let phys_w = (LOGICAL_WIDTH * self.dpi_scale).round() as u32;
+        let phys_h = ((logical_h * self.dpi_scale).round() as i32).min(max_phys_h) as u32;
+        let actual_logical_h = phys_h as f32 / self.dpi_scale;
+        self.current_logical_height = actual_logical_h;
+
+        let x = (work.right - phys_w as i32 - margin).max(work.left + margin);
+        let y = (work.bottom - phys_h as i32 - margin).max(work.top + margin);
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                phys_w as i32,
+                phys_h as i32,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+            if activate {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+
+        if (phys_w, phys_h) != self.current_phys_size {
+            self.rtv = None;
+            unsafe {
+                if self
+                    .swap_chain
+                    .ResizeBuffers(
+                        0,
+                        phys_w.max(1),
+                        phys_h.max(1),
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Default::default(),
+                    )
+                    .is_ok()
+                {
+                    if let Ok(backbuffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
+                        let mut new_rtv = None;
+                        if self
+                            .device
+                            .CreateRenderTargetView(&backbuffer, None, Some(&mut new_rtv))
+                            .is_ok()
+                        {
+                            self.rtv = new_rtv;
+                            self.current_phys_size = (phys_w, phys_h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn update_camera_frame(&mut self, rgb: &[u8], width: u32, height: u32) {
         let w = width as usize;
         let h = height as usize;
@@ -189,7 +253,6 @@ impl PopoverWindow {
             return;
         }
         self.mirrored_buf.resize(w * h * 3, 0);
-        // Mirror horizontally to match macOS AVCaptureVideoPreviewLayer.
         for row in 0..h {
             let src_row = &rgb[row * w * 3..(row + 1) * w * 3];
             let dst_row = &mut self.mirrored_buf[row * w * 3..(row + 1) * w * 3];
@@ -214,16 +277,34 @@ impl PopoverWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         settings: &mut Settings,
         output: &ShieldOutput,
         faces: &[DetectedFace],
+        auth_tags: &[FaceAuthTag],
+        enrolled_faces: &mut [EnrolledFace],
+        enrollment: &EnrollmentProgress,
         camera_status: &CameraStatus,
+        auth_locked: bool,
     ) -> PopoverActions {
         let mut actions = PopoverActions::default();
         if !self.visible {
             return actions;
+        }
+
+        let show_auth_panel =
+            settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active;
+        let desired_h = if show_auth_panel {
+            BASE_LOGICAL_HEIGHT
+                + 118.0
+                + (enrolled_faces.len().clamp(0, 4) as f32 * 26.0)
+        } else {
+            BASE_LOGICAL_HEIGHT
+        };
+        if (desired_h - self.current_logical_height).abs() > 4.0 {
+            self.position_above_tray(desired_h, false);
         }
 
         let events = {
@@ -241,7 +322,7 @@ impl PopoverWindow {
         let raw_input = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(LOGICAL_WIDTH, LOGICAL_HEIGHT),
+                Vec2::new(LOGICAL_WIDTH, self.current_logical_height),
             )),
             time: Some(self.start_instant.elapsed().as_secs_f64()),
             events,
@@ -258,47 +339,60 @@ impl PopoverWindow {
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui, |ui| {
-                    ui.set_width(LOGICAL_WIDTH - 28.0);
-                    actions = draw_popover_ui(
-                        ui,
-                        settings,
-                        output,
-                        faces,
-                        camera_status,
-                        cam_tex_id,
-                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(LOGICAL_WIDTH - 28.0);
+                        actions = draw_popover_ui(
+                            ui,
+                            settings,
+                            output,
+                            faces,
+                            auth_tags,
+                            enrolled_faces,
+                            enrollment,
+                            camera_status,
+                            auth_locked,
+                            cam_tex_id,
+                        );
+                    });
                 });
         });
 
         let (mut renderer_output, _, _) = split_output(full_output);
         renderer_output.pixels_per_point = self.dpi_scale;
 
-        unsafe {
-            let clear = [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0];
-            self.context.ClearRenderTargetView(&self.rtv, &clear);
-            let _ = self.renderer.render(
-                &self.context,
-                &self.rtv,
-                &self.egui_ctx,
-                renderer_output,
-            );
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+        if let Some(rtv) = self.rtv.as_ref() {
+            unsafe {
+                let clear = [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0];
+                self.context.ClearRenderTargetView(rtv, &clear);
+                let _ = self.renderer.render(
+                    &self.context,
+                    rtv,
+                    &self.egui_ctx,
+                    renderer_output,
+                );
+                let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            }
         }
 
         actions
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_popover_ui(
     ui: &mut egui::Ui,
     settings: &mut Settings,
     output: &ShieldOutput,
     faces: &[DetectedFace],
+    auth_tags: &[FaceAuthTag],
+    enrolled_faces: &mut [EnrolledFace],
+    enrollment: &EnrollmentProgress,
     camera_status: &CameraStatus,
+    auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
 ) -> PopoverActions {
     let mut actions = PopoverActions::default();
-    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
 
     // 1. Header
     ui.horizontal(|ui| {
@@ -312,7 +406,7 @@ fn draw_popover_ui(
                     .color(Color32::WHITE),
             );
             ui.label(
-                RichText::new(status_text(settings.enabled, camera_status, output))
+                RichText::new(status_text(settings.enabled, camera_status, output, auth_locked))
                     .size(11.0)
                     .color(Color32::from_rgb(165, 165, 172)),
             );
@@ -354,7 +448,16 @@ fn draw_popover_ui(
                 }
             });
     } else {
-        draw_camera_preview(ui, settings.enabled, faces, output.face_count, cam_tex_id);
+        draw_camera_preview(
+            ui,
+            settings.enabled,
+            faces,
+            auth_tags,
+            settings.authorized_faces_only && !enrolled_faces.is_empty(),
+            output.face_count,
+            auth_locked,
+            cam_tex_id,
+        );
         draw_yaw_gauge(
             ui,
             output.yaw_offset,
@@ -374,6 +477,25 @@ fn draw_popover_ui(
     }
     if trigger_row(ui, "Someone else looks", &mut settings.intruder_enabled, None) {
         actions.settings_changed = true;
+    }
+    if trigger_row(
+        ui,
+        "Authorized faces only",
+        &mut settings.authorized_faces_only,
+        Some("Require an enrolled face profile to keep the screen unblurred. Emergency unlock: Ctrl+Alt+U"),
+    ) {
+        actions.auth_toggled = Some(settings.authorized_faces_only);
+        actions.settings_changed = true;
+    }
+
+    if settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active {
+        draw_authorized_faces_panel(
+            ui,
+            settings,
+            enrolled_faces,
+            enrollment,
+            &mut actions,
+        );
     }
 
     ui.separator();
@@ -401,7 +523,13 @@ fn draw_popover_ui(
         actions.autostart_changed = true;
     }
 
-    if labeled_slider(ui, "Comfort zone", &mut settings.comfort_zone, 5.0..=30.0, "°") {
+    if labeled_slider(
+        ui,
+        "Comfort zone",
+        &mut settings.comfort_zone,
+        5.0..=30.0,
+        "°",
+    ) {
         actions.settings_changed = true;
     }
     if labeled_slider(
@@ -413,7 +541,13 @@ fn draw_popover_ui(
     ) {
         actions.settings_changed = true;
     }
-    if labeled_slider(ui, "Blur strength", &mut settings.blur_strength, 16.0..=90.0, "") {
+    if labeled_slider(
+        ui,
+        "Blur strength",
+        &mut settings.blur_strength,
+        16.0..=90.0,
+        "",
+    ) {
         actions.settings_changed = true;
     }
 
@@ -444,12 +578,132 @@ fn draw_popover_ui(
     actions
 }
 
-fn status_text(enabled: bool, cam: &CameraStatus, output: &ShieldOutput) -> &'static str {
+fn draw_authorized_faces_panel(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    enrolled_faces: &mut [EnrolledFace],
+    enrollment: &EnrollmentProgress,
+    actions: &mut PopoverActions,
+) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(38, 38, 42))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(276.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+            if enrollment.active {
+                let frac = (enrollment.collected as f32 / enrollment.target.max(1) as f32)
+                    .clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Look at camera · {} ({}/{})",
+                            enrollment.label, enrollment.collected, enrollment.target
+                        ))
+                        .size(11.0)
+                        .color(Color32::WHITE),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Cancel").clicked() {
+                            actions.cancel_enrollment = true;
+                        }
+                    });
+                });
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.small_button("+ Add Face").clicked() {
+                        actions.start_enrollment = true;
+                    }
+                    if enrolled_faces.is_empty() {
+                        ui.label(
+                            RichText::new("Enroll a face to lock")
+                                .size(10.5)
+                                .color(Color32::from_rgb(255, 180, 70)),
+                        );
+                    } else {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Clear All").clicked() {
+                                actions.clear_all_faces = true;
+                            }
+                        });
+                    }
+                });
+            }
+
+            for face in enrolled_faces.iter_mut() {
+                ui.horizontal(|ui| {
+                    let resp = ui.add_sized(
+                        Vec2::new(226.0, 20.0),
+                        egui::TextEdit::singleline(&mut face.label)
+                            .font(FontId::proportional(11.5))
+                            .frame(egui::Frame::new().fill(Color32::from_rgb(48, 48, 54)).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::symmetric(6, 2))),
+                    );
+                    if resp.changed() {
+                        actions.faces_renamed = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new("×").color(Color32::from_rgb(255, 95, 85)))
+                            .clicked()
+                        {
+                            actions.remove_face_id = Some(face.id);
+                        }
+                    });
+                });
+            }
+
+            // Match strictness slider (0.30..=0.65)
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Match strictness")
+                        .size(10.5)
+                        .color(Color32::from_rgb(200, 200, 206)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.2}", settings.face_similarity_threshold))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(174, 174, 180)),
+                    );
+                });
+            });
+            ui.spacing_mut().slider_width = 272.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut settings.face_similarity_threshold, 0.30..=0.65)
+                        .step_by(0.01)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                actions.settings_changed = true;
+            }
+
+            ui.label(
+                RichText::new("Emergency unlock: Ctrl+Alt+U")
+                    .size(10.0)
+                    .color(Color32::from_rgb(142, 142, 150)),
+            );
+        });
+}
+
+fn status_text(
+    enabled: bool,
+    cam: &CameraStatus,
+    output: &ShieldOutput,
+    auth_locked: bool,
+) -> &'static str {
     if !enabled {
         return "Paused · camera off";
     }
     if matches!(cam, CameraStatus::Unavailable(_)) {
         return "No camera · check privacy";
+    }
+    if auth_locked {
+        return "Shielded · unrecognized face";
     }
     if output.calibrating {
         return "Calibrating · look at your screen";
@@ -485,11 +739,15 @@ fn draw_mini_eye(ui: &mut egui::Ui, enabled: bool, reason: ShieldReason) {
     p.circle_filled(c, 4.0, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_camera_preview(
     ui: &mut egui::Ui,
     enabled: bool,
     faces: &[DetectedFace],
+    auth_tags: &[FaceAuthTag],
+    auth_active: bool,
     face_count: usize,
+    auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
 ) {
     let size = Vec2::new(288.0, 216.0);
@@ -507,7 +765,6 @@ fn draw_camera_preview(
             );
         }
 
-        // Primary face is largest area.
         let primary_idx = faces
             .iter()
             .enumerate()
@@ -521,17 +778,58 @@ fn draw_camera_preview(
                 Pos2::new(rect.left() + mirrored_x * size.x, rect.top() + by * size.y),
                 Vec2::new(bw * size.x, bh * size.y),
             );
-            let color = if Some(i) == primary_idx {
-                Color32::from_rgb(52, 199, 89)
+
+            let tag = auth_tags.get(i).unwrap_or(&FaceAuthTag::Unchecked);
+            let (color, tag_text) = if auth_active {
+                match tag {
+                    FaceAuthTag::Authorized { label, score } => (
+                        Color32::from_rgb(52, 199, 89),
+                        Some(format!("{label} ({score:.2})")),
+                    ),
+                    FaceAuthTag::Unknown { .. } => {
+                        let c = if auth_locked {
+                            Color32::from_rgb(255, 59, 48)
+                        } else {
+                            Color32::from_rgb(255, 149, 0)
+                        };
+                        (c, Some("Unknown".to_string()))
+                    }
+                    FaceAuthTag::Unchecked => {
+                        let c = if Some(i) == primary_idx {
+                            Color32::from_rgb(52, 199, 89)
+                        } else {
+                            Color32::from_rgb(255, 59, 48)
+                        };
+                        (c, None)
+                    }
+                }
             } else {
-                Color32::from_rgb(255, 59, 48)
+                let c = if Some(i) == primary_idx {
+                    Color32::from_rgb(52, 199, 89)
+                } else {
+                    Color32::from_rgb(255, 59, 48)
+                };
+                (c, None)
             };
+
             p.rect_stroke(
                 box_rect,
                 CornerRadius::same(8),
                 Stroke::new(2.0, color),
                 egui::StrokeKind::Inside,
             );
+
+            if let Some(txt) = tag_text {
+                let galley = p.layout_no_wrap(txt, FontId::monospace(10.0), Color32::WHITE);
+                let lbl_pos = Pos2::new(
+                    box_rect.left().clamp(rect.left(), rect.right() - galley.size().x - 10.0),
+                    (box_rect.top() - galley.size().y - 6.0).max(rect.top() + 4.0),
+                );
+                let lbl_rect =
+                    Rect::from_min_size(lbl_pos, galley.size() + Vec2::new(10.0, 4.0));
+                p.rect_filled(lbl_rect, CornerRadius::same(6), color);
+                p.galley(lbl_pos + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+            }
         }
 
         // Top-left face count pill
@@ -735,7 +1033,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
             0,
             0,
             320,
-            574,
+            BASE_LOGICAL_HEIGHT as i32,
             None,
             None,
             Some(hinst),
@@ -887,6 +1185,8 @@ fn vk_to_egui_key(vk: u32) -> Option<Key> {
         0x0D => Some(Key::Enter),
         0x09 => Some(Key::Tab),
         0x20 => Some(Key::Space),
+        0x08 => Some(Key::Backspace),
+        0x2E => Some(Key::Delete),
         0x25 => Some(Key::ArrowLeft),
         0x26 => Some(Key::ArrowUp),
         0x27 => Some(Key::ArrowRight),

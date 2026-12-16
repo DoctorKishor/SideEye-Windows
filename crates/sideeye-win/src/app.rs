@@ -23,11 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::camera::{CameraCapture, CameraEvent, CameraStatus};
-use crate::detector::{DetectedFace, FaceDetector};
-use crate::hotkeys::{HotKeys, HOTKEY_PAUSE_ID, HOTKEY_RECENTER_ID};
+use crate::detector::{l2_normalize, DetectedFace, FaceDetector};
+use crate::hotkeys::{HotKeys, HOTKEY_PAUSE_ID, HOTKEY_RECENTER_ID, HOTKEY_UNLOCK_ID};
 use crate::overlay::ShieldOverlayController;
-use crate::settings::Settings;
-use crate::ui::popover::PopoverWindow;
+use crate::settings::{
+    best_face_match, load_enrolled_faces, next_face_id, next_face_label, save_enrolled_faces,
+    EnrolledFace, Settings,
+};
+use crate::ui::popover::{EnrollmentProgress, FaceAuthTag, PopoverWindow};
 use crate::ui::tray::{TrayAction, TrayController, TrayStatus};
 
 const WTS_SESSION_LOCK: usize = 0x7;
@@ -38,11 +41,31 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
 /// Cap popover UI repaints to ~25 fps while open.
 const POPOVER_FRAME_INTERVAL: Duration = Duration::from_millis(40);
+/// Normal periodic embedding refresh while a face stays present.
+const EMBED_REFRESH_SECS: f64 = 1.5;
+/// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
+const MISMATCH_RECHECK_SECS: f64 = 0.4;
+/// Minimum interval between enrollment samples (~0.5s total for 5 samples).
+const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
+const ENROLL_TARGET_SAMPLES: usize = 5;
+const MISMATCH_LOCK_STRIKES: u8 = 3;
+
+struct WorkerFlags {
+    fast_tracking: Arc<AtomicBool>,
+    popover_visible: Arc<AtomicBool>,
+    auth_enabled: Arc<AtomicBool>,
+    enrolling: Arc<AtomicBool>,
+    force_embed: Arc<AtomicBool>,
+    mismatch_active: Arc<AtomicBool>,
+    check_intruder_auth: Arc<AtomicBool>,
+}
 
 enum WorkerMsg {
     CameraStatus(CameraStatus),
     FrameResult {
         faces: Vec<DetectedFace>,
+        embeddings: Vec<Option<Vec<f32>>>,
+        enroll_embedding: Option<Vec<f32>>,
         rgb: Option<Vec<u8>>,
         width: u32,
         height: u32,
@@ -50,10 +73,16 @@ enum WorkerMsg {
     },
 }
 
+struct EnrollmentCollector {
+    label: String,
+    samples: Vec<Vec<f32>>,
+}
+
 #[derive(Default)]
 struct CoordEvents {
     toggle_pause: bool,
     recenter: bool,
+    emergency_unlock: bool,
     suspended: Option<bool>,
     display_changed: bool,
 }
@@ -75,6 +104,14 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let start_instant = Instant::now();
     let mut settings = Settings::load();
+    let mut enrolled_faces = load_enrolled_faces();
+
+    // Zero-profile failsafe: never enforce authorization if no profiles exist.
+    if settings.authorized_faces_only && enrolled_faces.is_empty() {
+        settings.authorized_faces_only = false;
+        settings.save();
+    }
+
     let mut engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
     let mut overlay = ShieldOverlayController::new(settings.blur_strength, settings.multi_monitor);
     overlay.rebuild_monitors();
@@ -86,33 +123,50 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         let _ = WTSRegisterSessionNotification(coord_hwnd, NOTIFY_FOR_THIS_SESSION);
     }
 
-    let mut tray = TrayController::new(TrayStatus::from_state(
-        settings.enabled,
-        false,
-        ShieldReason::None,
-    ))?;
+    let mut tray = TrayController::new(
+        TrayStatus::from_state(settings.enabled, false, ShieldReason::None),
+        settings.authorized_faces_only,
+    )?;
     let mut popover = PopoverWindow::new(start_instant)?;
     if open_popover {
         popover.show();
     }
-    let popover_visible_flag = Arc::new(AtomicBool::new(popover.is_visible()));
-
-    let mut log_file = if log_enabled { open_log_file() } else { None };
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
-    let fast_tracking_flag = camera.fast_tracking_flag();
+    let flags = WorkerFlags {
+        fast_tracking: camera.fast_tracking_flag(),
+        popover_visible: Arc::new(AtomicBool::new(popover.is_visible())),
+        auth_enabled: Arc::new(AtomicBool::new(
+            settings.authorized_faces_only && !enrolled_faces.is_empty(),
+        )),
+        enrolling: Arc::new(AtomicBool::new(false)),
+        force_embed: Arc::new(AtomicBool::new(false)),
+        mismatch_active: Arc::new(AtomicBool::new(false)),
+        check_intruder_auth: Arc::new(AtomicBool::new(settings.intruder_enabled)),
+    };
+
     let worker_rx = spawn_detector_worker(
         cam_rx,
-        fast_tracking_flag,
-        Arc::clone(&popover_visible_flag),
+        Arc::clone(&flags.fast_tracking),
+        Arc::clone(&flags.popover_visible),
+        Arc::clone(&flags.auth_enabled),
+        Arc::clone(&flags.enrolling),
+        Arc::clone(&flags.force_embed),
+        Arc::clone(&flags.mismatch_active),
+        Arc::clone(&flags.check_intruder_auth),
     );
     if !demo && settings.enabled {
         camera.start();
     }
 
+    let mut log_file = if log_enabled { open_log_file() } else { None };
     let mut camera_status = CameraStatus::Unknown;
     let mut current_output = ShieldOutput::CLEAR;
     let mut current_faces: Vec<DetectedFace> = Vec::new();
+    let mut auth_tags: Vec<FaceAuthTag> = Vec::new();
+    let mut mismatch_streak: u8 = 0;
+    let mut last_secondary_unauthorized = false;
+    let mut enrollment: Option<EnrollmentCollector> = None;
     let mut suspended = false;
     let mut running = true;
     let mut demo_idx = 0usize;
@@ -153,6 +207,24 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 coord_events.display_changed = false;
                 overlay.rebuild_monitors();
             }
+
+            if coord_events.emergency_unlock {
+                coord_events.emergency_unlock = false;
+                perform_emergency_unlock(
+                    &mut settings,
+                    &mut engine,
+                    &mut overlay,
+                    &tray,
+                    &flags,
+                    &mut enrollment,
+                    &mut mismatch_streak,
+                    &mut last_secondary_unauthorized,
+                    &mut auth_tags,
+                    &mut current_output,
+                );
+                popover_needs_repaint = true;
+            }
+
             if let Some(s) = coord_events.suspended.take() {
                 if suspended != s {
                     suspended = s;
@@ -165,6 +237,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         &mut engine,
                         &mut current_output,
                         &mut current_faces,
+                        &mut auth_tags,
+                        &mut mismatch_streak,
+                        &mut last_secondary_unauthorized,
+                        &flags,
+                        &enrolled_faces,
                     );
                 }
             }
@@ -181,6 +258,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     &mut engine,
                     &mut current_output,
                     &mut current_faces,
+                    &mut auth_tags,
+                    &mut mismatch_streak,
+                    &mut last_secondary_unauthorized,
+                    &flags,
+                    &enrolled_faces,
                 );
                 popover_needs_repaint = true;
             }
@@ -196,7 +278,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 match action {
                     TrayAction::TogglePopover => {
                         popover.toggle();
-                        popover_visible_flag.store(popover.is_visible(), Ordering::Relaxed);
+                        flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
                         if popover.is_visible() {
                             popover_needs_repaint = true;
                         }
@@ -213,7 +295,45 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             &mut engine,
                             &mut current_output,
                             &mut current_faces,
+                            &mut auth_tags,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &flags,
+                            &enrolled_faces,
                         );
+                        popover_needs_repaint = true;
+                    }
+                    TrayAction::ToggleAuthorizedFaces(checked) => {
+                        if !checked {
+                            perform_emergency_unlock(
+                                &mut settings,
+                                &mut engine,
+                                &mut overlay,
+                                &tray,
+                                &flags,
+                                &mut enrollment,
+                                &mut mismatch_streak,
+                                &mut last_secondary_unauthorized,
+                                &mut auth_tags,
+                                &mut current_output,
+                            );
+                        } else if enrolled_faces.is_empty() {
+                            // Zero-profile safety: open popover & enroll Face 1 instead of locking out.
+                            settings.authorized_faces_only = true;
+                            settings.save();
+                            tray.set_authorized_faces_checked(true);
+                            start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                            if !popover.is_visible() {
+                                popover.show();
+                                flags.popover_visible.store(true, Ordering::Relaxed);
+                            }
+                        } else {
+                            settings.authorized_faces_only = true;
+                            settings.save();
+                            tray.set_authorized_faces_checked(true);
+                            flags.auth_enabled.store(true, Ordering::Relaxed);
+                            flags.force_embed.store(true, Ordering::Relaxed);
+                        }
                         popover_needs_repaint = true;
                     }
                     TrayAction::Recenter => {
@@ -253,13 +373,180 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                     WorkerMsg::FrameResult {
                         faces,
+                        embeddings,
+                        enroll_embedding,
                         rgb,
                         width,
                         height,
                         time_secs,
                     } => {
+                        // Zero-profile failsafe check
+                        if settings.authorized_faces_only
+                            && enrolled_faces.is_empty()
+                            && enrollment.is_none()
+                        {
+                            settings.authorized_faces_only = false;
+                            settings.save();
+                            tray.set_authorized_faces_checked(false);
+                            flags.auth_enabled.store(false, Ordering::Relaxed);
+                        }
+
+                        // Handle enrollment capture samples
+                        if let (Some(emb), Some(col)) = (enroll_embedding, enrollment.as_mut()) {
+                            col.samples.push(emb);
+                            popover_needs_repaint = true;
+                            if col.samples.len() >= ENROLL_TARGET_SAMPLES {
+                                let dim = col.samples[0].len();
+                                let mut avg = vec![0.0f32; dim];
+                                for s in &col.samples {
+                                    for (a, &b) in avg.iter_mut().zip(s.iter()) {
+                                        *a += b;
+                                    }
+                                }
+                                let n = col.samples.len() as f32;
+                                for v in &mut avg {
+                                    *v /= n;
+                                }
+                                l2_normalize(&mut avg);
+                                enrolled_faces.push(EnrolledFace {
+                                    id: next_face_id(&enrolled_faces),
+                                    label: col.label.clone(),
+                                    embedding: avg,
+                                });
+                                save_enrolled_faces(&enrolled_faces);
+                                enrollment = None;
+                                flags.enrolling.store(false, Ordering::Relaxed);
+                                mismatch_streak = 0;
+                                last_secondary_unauthorized = false;
+                                flags.mismatch_active.store(false, Ordering::Relaxed);
+                                flags
+                                    .auth_enabled
+                                    .store(settings.authorized_faces_only, Ordering::Relaxed);
+                                flags.force_embed.store(true, Ordering::Relaxed);
+                                engine.clear_intruder_hold();
+                            }
+                        }
+
                         if !demo && settings.enabled && !suspended {
-                            let samples: Vec<FaceSample> = faces.iter().map(|f| f.sample).collect();
+                            let auth_active =
+                                settings.authorized_faces_only && !enrolled_faces.is_empty();
+                            flags.auth_enabled.store(auth_active, Ordering::Relaxed);
+                            flags
+                                .check_intruder_auth
+                                .store(settings.intruder_enabled, Ordering::Relaxed);
+
+                            let primary_idx = faces
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| a.sample.area.total_cmp(&b.sample.area))
+                                .map(|(i, _)| i);
+
+                            if auth_active {
+                                if faces.is_empty() {
+                                    auth_tags.clear();
+                                    mismatch_streak = 0;
+                                    last_secondary_unauthorized = false;
+                                    flags.mismatch_active.store(false, Ordering::Relaxed);
+                                    engine.set_unauthorized_primary(false);
+                                } else {
+                                    let has_new_embeddings =
+                                        embeddings.iter().any(|e| e.is_some());
+                                    if has_new_embeddings {
+                                        auth_tags.resize(faces.len(), FaceAuthTag::Unchecked);
+                                        for (i, emb_opt) in embeddings.iter().enumerate() {
+                                            if let Some(emb) = emb_opt.as_deref() {
+                                                if let Some((profile, score)) =
+                                                    best_face_match(emb, &enrolled_faces)
+                                                {
+                                                    if score >= settings.face_similarity_threshold {
+                                                        auth_tags[i] = FaceAuthTag::Authorized {
+                                                            label: profile.label.clone(),
+                                                            score,
+                                                        };
+                                                    } else {
+                                                        auth_tags[i] =
+                                                            FaceAuthTag::Unknown { score };
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(pidx) = primary_idx {
+                                            match auth_tags.get(pidx) {
+                                                Some(FaceAuthTag::Authorized { .. }) => {
+                                                    mismatch_streak = 0;
+                                                    flags
+                                                        .mismatch_active
+                                                        .store(false, Ordering::Relaxed);
+                                                }
+                                                Some(FaceAuthTag::Unknown { .. }) => {
+                                                    mismatch_streak =
+                                                        mismatch_streak.saturating_add(1);
+                                                    flags
+                                                        .mismatch_active
+                                                        .store(true, Ordering::Relaxed);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+
+                                        last_secondary_unauthorized = if settings.intruder_enabled {
+                                            faces
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|&(i, f)| {
+                                                    Some(i) != primary_idx
+                                                        && f.sample.area
+                                                            >= engine.config.intruder_min_area
+                                                })
+                                                .any(|(i, _)| {
+                                                    !matches!(
+                                                        auth_tags.get(i),
+                                                        Some(FaceAuthTag::Authorized { .. })
+                                                    )
+                                                })
+                                        } else {
+                                            false
+                                        };
+                                    } else if auth_tags.len() != faces.len() {
+                                        auth_tags.resize(faces.len(), FaceAuthTag::Unchecked);
+                                    }
+                                    engine.set_unauthorized_primary(
+                                        mismatch_streak >= MISMATCH_LOCK_STRIKES,
+                                    );
+                                }
+                            } else {
+                                auth_tags.clear();
+                                mismatch_streak = 0;
+                                last_secondary_unauthorized = false;
+                                flags.mismatch_active.store(false, Ordering::Relaxed);
+                                engine.set_unauthorized_primary(false);
+                            }
+
+                            // When authorized_faces_only is active, omit authorized secondary faces
+                            // so multiple enrolled viewers are allowed simultaneously.
+                            let samples: Vec<FaceSample> = if auth_active {
+                                let mut out_samples = Vec::with_capacity(faces.len());
+                                if let Some(pidx) = primary_idx {
+                                    out_samples.push(faces[pidx].sample);
+                                }
+                                if last_secondary_unauthorized {
+                                    for (i, f) in faces.iter().enumerate() {
+                                        if Some(i) != primary_idx
+                                            && !matches!(
+                                                auth_tags.get(i),
+                                                Some(FaceAuthTag::Authorized { .. })
+                                            )
+                                        {
+                                            out_samples.push(f.sample);
+                                        }
+                                    }
+                                }
+                                out_samples
+                            } else {
+                                faces.iter().map(|f| f.sample).collect()
+                            };
+
                             let output = engine.process(&samples, time_secs);
                             current_output = output;
                             current_faces = faces;
@@ -279,9 +566,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             };
                             let resting = output.level == 0.0
                                 && !output.calibrating
-                                && samples.len() == 1
-                                && deviation <= settings.comfort_zone * 0.5;
-                            camera.set_fast_tracking(!samples.is_empty() && !resting);
+                                && current_faces.len() == 1
+                                && deviation <= settings.comfort_zone * 0.5
+                                && mismatch_streak == 0
+                                && enrollment.is_none();
+                            camera.set_fast_tracking(!current_faces.is_empty() && !resting);
 
                             if let Some(file) = log_file.as_mut() {
                                 write_log_line(file, time_secs, &output, &current_faces);
@@ -293,7 +582,6 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 }
             }
 
-            // Zero-work idle overlay: skip ticking & desktop duplication completely when clear.
             if !overlay.is_clear() {
                 overlay.tick();
             }
@@ -302,21 +590,112 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 let has_input = popover.has_pending_input();
                 let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
                 if has_input || (popover_needs_repaint && due) || due {
+                    let enroll_progress = match &enrollment {
+                        Some(col) => EnrollmentProgress {
+                            active: true,
+                            label: col.label.clone(),
+                            collected: col.samples.len(),
+                            target: ENROLL_TARGET_SAMPLES,
+                        },
+                        None => EnrollmentProgress::default(),
+                    };
+                    let auth_locked = settings.authorized_faces_only
+                        && !enrolled_faces.is_empty()
+                        && mismatch_streak >= MISMATCH_LOCK_STRIKES;
+
                     let pa = popover.render(
                         &mut settings,
                         &current_output,
                         &current_faces,
+                        &auth_tags,
+                        &mut enrolled_faces,
+                        &enroll_progress,
                         &camera_status,
+                        auth_locked,
                     );
                     last_popover_render = Instant::now();
                     popover_needs_repaint = false;
-                    popover_visible_flag.store(popover.is_visible(), Ordering::Relaxed);
+                    flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
 
                     if pa.multi_monitor_changed {
                         overlay.set_multi_monitor(settings.multi_monitor);
                     }
                     if pa.autostart_changed {
                         crate::settings::sync_autostart(settings.start_with_windows);
+                    }
+                    if let Some(enabled) = pa.auth_toggled {
+                        tray.set_authorized_faces_checked(enabled);
+                        if !enabled {
+                            perform_emergency_unlock(
+                                &mut settings,
+                                &mut engine,
+                                &mut overlay,
+                                &tray,
+                                &flags,
+                                &mut enrollment,
+                                &mut mismatch_streak,
+                                &mut last_secondary_unauthorized,
+                                &mut auth_tags,
+                                &mut current_output,
+                            );
+                        } else if enrolled_faces.is_empty() {
+                            start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                        } else {
+                            flags.auth_enabled.store(true, Ordering::Relaxed);
+                            flags.force_embed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    if pa.start_enrollment {
+                        start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                    }
+                    if pa.cancel_enrollment {
+                        enrollment = None;
+                        flags.enrolling.store(false, Ordering::Relaxed);
+                        if settings.authorized_faces_only && enrolled_faces.is_empty() {
+                            settings.authorized_faces_only = false;
+                            settings.save();
+                            tray.set_authorized_faces_checked(false);
+                        }
+                    }
+                    if let Some(id) = pa.remove_face_id {
+                        enrolled_faces.retain(|f| f.id != id);
+                        save_enrolled_faces(&enrolled_faces);
+                        if enrolled_faces.is_empty() && settings.authorized_faces_only {
+                            perform_emergency_unlock(
+                                &mut settings,
+                                &mut engine,
+                                &mut overlay,
+                                &tray,
+                                &flags,
+                                &mut enrollment,
+                                &mut mismatch_streak,
+                                &mut last_secondary_unauthorized,
+                                &mut auth_tags,
+                                &mut current_output,
+                            );
+                        } else {
+                            flags.force_embed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    if pa.clear_all_faces {
+                        enrolled_faces.clear();
+                        save_enrolled_faces(&enrolled_faces);
+                        perform_emergency_unlock(
+                            &mut settings,
+                            &mut engine,
+                            &mut overlay,
+                            &tray,
+                            &flags,
+                            &mut enrollment,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &mut auth_tags,
+                            &mut current_output,
+                        );
+                    }
+                    if pa.faces_renamed {
+                        save_enrolled_faces(&enrolled_faces);
+                        flags.force_embed.store(true, Ordering::Relaxed);
                     }
                     if pa.settings_changed {
                         settings.save();
@@ -329,6 +708,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             &mut engine,
                             &mut current_output,
                             &mut current_faces,
+                            &mut auth_tags,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &flags,
+                            &enrolled_faces,
                         );
                     }
                     if pa.recenter {
@@ -342,7 +726,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                 }
             } else {
-                popover_visible_flag.store(false, Ordering::Relaxed);
+                flags.popover_visible.store(false, Ordering::Relaxed);
             }
 
             let cam_unavailable = matches!(camera_status, CameraStatus::Unavailable(_));
@@ -370,6 +754,50 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     Ok(())
 }
 
+fn start_enrollment(
+    enrolled_faces: &[EnrolledFace],
+    enrollment: &mut Option<EnrollmentCollector>,
+    flags: &WorkerFlags,
+) {
+    let label = next_face_label(enrolled_faces);
+    *enrollment = Some(EnrollmentCollector {
+        label,
+        samples: Vec::with_capacity(ENROLL_TARGET_SAMPLES),
+    });
+    flags.enrolling.store(true, Ordering::Relaxed);
+    flags.fast_tracking.store(true, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_emergency_unlock(
+    settings: &mut Settings,
+    engine: &mut ShieldEngine,
+    overlay: &mut ShieldOverlayController,
+    tray: &TrayController,
+    flags: &WorkerFlags,
+    enrollment: &mut Option<EnrollmentCollector>,
+    mismatch_streak: &mut u8,
+    last_secondary_unauthorized: &mut bool,
+    auth_tags: &mut Vec<FaceAuthTag>,
+    current_output: &mut ShieldOutput,
+) {
+    settings.authorized_faces_only = false;
+    settings.save();
+    tray.set_authorized_faces_checked(false);
+    *enrollment = None;
+    flags.enrolling.store(false, Ordering::Relaxed);
+    flags.auth_enabled.store(false, Ordering::Relaxed);
+    flags.mismatch_active.store(false, Ordering::Relaxed);
+    *mismatch_streak = 0;
+    *last_secondary_unauthorized = false;
+    auth_tags.clear();
+    engine.clear_intruder_hold();
+    if current_output.reason == ShieldReason::Intruder {
+        *current_output = ShieldOutput::CLEAR;
+        overlay.set_target(0.0, ShieldReason::None, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_active_state(
     settings: &Settings,
@@ -380,9 +808,21 @@ fn apply_active_state(
     engine: &mut ShieldEngine,
     current_output: &mut ShieldOutput,
     current_faces: &mut Vec<DetectedFace>,
+    auth_tags: &mut Vec<FaceAuthTag>,
+    mismatch_streak: &mut u8,
+    last_secondary_unauthorized: &mut bool,
+    flags: &WorkerFlags,
+    enrolled_faces: &[EnrolledFace],
 ) {
     engine.config = settings.engine_config();
     overlay.max_radius = settings.blur_strength;
+    flags.auth_enabled.store(
+        settings.authorized_faces_only && !enrolled_faces.is_empty(),
+        Ordering::Relaxed,
+    );
+    flags
+        .check_intruder_auth
+        .store(settings.intruder_enabled, Ordering::Relaxed);
 
     if demo {
         return;
@@ -395,14 +835,24 @@ fn apply_active_state(
         overlay.clear();
         *current_output = ShieldOutput::CLEAR;
         current_faces.clear();
+        auth_tags.clear();
+        *mismatch_streak = 0;
+        *last_secondary_unauthorized = false;
+        flags.mismatch_active.store(false, Ordering::Relaxed);
         *engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_detector_worker(
     cam_rx: Receiver<CameraEvent>,
     fast_tracking: Arc<AtomicBool>,
     popover_visible: Arc<AtomicBool>,
+    auth_enabled: Arc<AtomicBool>,
+    enrolling: Arc<AtomicBool>,
+    force_embed: Arc<AtomicBool>,
+    mismatch_active: Arc<AtomicBool>,
+    check_intruder_auth: Arc<AtomicBool>,
 ) -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::sync_channel(4);
     thread::Builder::new()
@@ -416,19 +866,101 @@ fn spawn_detector_worker(
                 }
             };
 
+            let mut prev_face_count = 0usize;
+            let mut prev_primary_box: Option<[f32; 4]> = None;
+            let mut last_embed_time = -10.0f64;
+            let mut last_enroll_time = -10.0f64;
+
             while let Ok(evt) = cam_rx.recv() {
                 match evt {
                     CameraEvent::Status(st) => {
                         let _ = tx.send(WorkerMsg::CameraStatus(st));
                     }
                     CameraEvent::Frame(frame) => {
-                        let resting = !fast_tracking.load(Ordering::Relaxed);
+                        let is_enrolling = enrolling.load(Ordering::Relaxed);
+                        let resting = !is_enrolling && !fast_tracking.load(Ordering::Relaxed);
                         let faces = if let Some(det) = detector.as_mut() {
                             det.detect(&frame.rgb, frame.width, frame.height, resting)
                                 .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
+
+                        let primary_idx = faces
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.sample.area.total_cmp(&b.sample.area))
+                            .map(|(i, _)| i);
+
+                        let mut enroll_embedding = None;
+                        if is_enrolling {
+                            if let (Some(pidx), Some(det)) = (primary_idx, detector.as_mut()) {
+                                if frame.time_secs - last_enroll_time >= ENROLL_SAMPLE_INTERVAL_SECS
+                                {
+                                    last_enroll_time = frame.time_secs;
+                                    enroll_embedding = det
+                                        .embed_face(
+                                            &frame.rgb,
+                                            frame.width,
+                                            frame.height,
+                                            &faces[pidx].kps_norm,
+                                        )
+                                        .ok();
+                                }
+                            }
+                        }
+
+                        let mut embeddings = Vec::new();
+                        if auth_enabled.load(Ordering::Relaxed) && !faces.is_empty() {
+                            let cur_box = primary_idx.map(|i| faces[i].box_norm);
+                            let box_shifted = match (prev_primary_box, cur_box) {
+                                (Some(a), Some(b)) => {
+                                    let cx_a = a[0] + a[2] * 0.5;
+                                    let cy_a = a[1] + a[3] * 0.5;
+                                    let cx_b = b[0] + b[2] * 0.5;
+                                    let cy_b = b[1] + b[3] * 0.5;
+                                    (cx_a - cx_b).abs() > 0.08
+                                        || (cy_a - cy_b).abs() > 0.08
+                                        || (a[2] - b[2]).abs() > 0.06
+                                }
+                                _ => true,
+                            };
+
+                            let interval = if mismatch_active.load(Ordering::Relaxed) {
+                                MISMATCH_RECHECK_SECS
+                            } else {
+                                EMBED_REFRESH_SECS
+                            };
+                            let should_embed = force_embed.swap(false, Ordering::Relaxed)
+                                || prev_face_count != faces.len()
+                                || box_shifted
+                                || (frame.time_secs - last_embed_time >= interval);
+
+                            if should_embed {
+                                last_embed_time = frame.time_secs;
+                                embeddings.resize(faces.len(), None);
+                                let check_all = check_intruder_auth.load(Ordering::Relaxed);
+                                if let Some(det) = detector.as_mut() {
+                                    for (i, face) in faces.iter().enumerate() {
+                                        if Some(i) == primary_idx || check_all {
+                                            embeddings[i] = det
+                                                .embed_face(
+                                                    &frame.rgb,
+                                                    frame.width,
+                                                    frame.height,
+                                                    &face.kps_norm,
+                                                )
+                                                .ok();
+                                        }
+                                    }
+                                }
+                            }
+                            prev_primary_box = cur_box;
+                        } else {
+                            prev_primary_box = None;
+                        }
+                        prev_face_count = faces.len();
+
                         let send_rgb = if popover_visible.load(Ordering::Relaxed) {
                             Some(frame.rgb)
                         } else {
@@ -436,6 +968,8 @@ fn spawn_detector_worker(
                         };
                         let _ = tx.try_send(WorkerMsg::FrameResult {
                             faces,
+                            embeddings,
+                            enroll_embedding,
                             rgb: send_rgb,
                             width: frame.width,
                             height: frame.height,
@@ -563,6 +1097,8 @@ unsafe extern "system" fn coord_wndproc(
                 events.toggle_pause = true;
             } else if id == HOTKEY_RECENTER_ID {
                 events.recenter = true;
+            } else if id == HOTKEY_UNLOCK_ID {
+                events.emergency_unlock = true;
             }
             LRESULT(0)
         }

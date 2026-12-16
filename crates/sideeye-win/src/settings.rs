@@ -53,6 +53,10 @@ pub struct Settings {
     pub multi_monitor: bool,
     /// Launch SideEye automatically on Windows sign-in.
     pub start_with_windows: bool,
+    /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
+    pub authorized_faces_only: bool,
+    /// Cosine similarity threshold (`0.30..=0.65`) for authorized face matching.
+    pub face_similarity_threshold: f32,
     /// Manual recenter pose saved across launches.
     pub saved_center: Option<SavedCenter>,
 }
@@ -70,9 +74,83 @@ impl Default for Settings {
             blur_strength: 48.0,
             multi_monitor: true,
             start_with_windows: false,
+            authorized_faces_only: false,
+            face_similarity_threshold: 0.42,
             saved_center: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnrolledFace {
+    pub id: u64,
+    pub label: String,
+    pub embedding: Vec<f32>,
+}
+
+pub fn authorized_faces_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("SideEye").join("authorized_faces.json")
+}
+
+pub fn load_enrolled_faces() -> Vec<EnrolledFace> {
+    load_enrolled_from_path(&authorized_faces_path())
+}
+
+pub fn save_enrolled_faces(faces: &[EnrolledFace]) {
+    save_enrolled_to_path(&authorized_faces_path(), faces);
+}
+
+pub fn load_enrolled_from_path(path: &Path) -> Vec<EnrolledFace> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut faces: Vec<EnrolledFace> = serde_json::from_str(&raw).unwrap_or_default();
+    faces.retain(|f| !f.embedding.is_empty());
+    faces
+}
+
+pub fn save_enrolled_to_path(path: &Path, faces: &[EnrolledFace]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(faces) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn next_face_id(faces: &[EnrolledFace]) -> u64 {
+    faces.iter().map(|f| f.id).max().unwrap_or(0) + 1
+}
+
+pub fn next_face_label(faces: &[EnrolledFace]) -> String {
+    let mut idx = 1usize;
+    loop {
+        let candidate = format!("Face {idx}");
+        if !faces.iter().any(|f| f.label == candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+pub fn best_face_match<'a>(
+    embedding: &[f32],
+    profiles: &'a [EnrolledFace],
+) -> Option<(&'a EnrolledFace, f32)> {
+    profiles
+        .iter()
+        .map(|p| (p, cosine_similarity(embedding, &p.embedding)))
+        .max_by(|(_, sa), (_, sb)| sa.total_cmp(sb))
 }
 
 impl Settings {
@@ -227,8 +305,45 @@ mod tests {
         assert_eq!(s.blur_strength, 48.0);
         assert!(s.multi_monitor);
         assert!(!s.start_with_windows);
+        assert!(!s.authorized_faces_only);
+        assert_eq!(s.face_similarity_threshold, 0.42);
         assert!(s.saved_center.is_none());
         assert_eq!(s.engine_config().full_angle, 50.0);
+    }
+
+    #[test]
+    fn enrolled_faces_round_trip_and_best_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "sideeye_enrolled_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("authorized_faces.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let profiles = vec![
+            EnrolledFace {
+                id: 1,
+                label: "Face 1".to_string(),
+                embedding: vec![1.0, 0.0, 0.0],
+            },
+            EnrolledFace {
+                id: 2,
+                label: "Face 2".to_string(),
+                embedding: vec![0.0, 1.0, 0.0],
+            },
+        ];
+        save_enrolled_to_path(&path, &profiles);
+        let loaded = load_enrolled_from_path(&path);
+        assert_eq!(loaded, profiles);
+        assert_eq!(next_face_id(&loaded), 3);
+        assert_eq!(next_face_label(&loaded), "Face 3");
+
+        let query = vec![0.1, 0.99, 0.0];
+        let (matched, score) = best_face_match(&query, &loaded).unwrap();
+        assert_eq!(matched.label, "Face 2");
+        assert!(score > 0.98);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

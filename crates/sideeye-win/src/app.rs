@@ -38,8 +38,13 @@ use crate::settings::{
     best_face_match, load_enrolled_faces, next_face_id, next_face_label, save_enrolled_faces,
     EnrolledFace, Settings,
 };
-use crate::ui::popover::{EnrollmentProgress, FaceAuthTag, PopoverWindow};
+use crate::ui::popover::{
+    EnrollmentProgress, FaceAuthTag, PopoverWindow, UpdateStatus, UpdateUiState,
+};
 use crate::ui::tray::{TrayAction, TrayController, TrayStatus};
+use crate::updater::{
+    launch_self_replace_and_relaunch, spawn_check_thread, spawn_download_thread, UpdateEvent,
+};
 
 const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
@@ -200,6 +205,13 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut last_secondary_unauthorized = false;
     let mut enrollment: Option<EnrollmentCollector> = None;
     let mut enroll_notice: Option<(String, Instant)> = None;
+    let mut update_ui = UpdateUiState::default();
+    let mut update_manual_check = false;
+    let mut update_rx: Option<Receiver<UpdateEvent>> = if !demo && settings.auto_check_updates {
+        Some(spawn_check_thread())
+    } else {
+        None
+    };
     let mut suspended = false;
     let mut running = true;
     let mut demo_idx = 0usize;
@@ -645,6 +657,73 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 overlay.tick();
             }
 
+            let mut finish_update_rx = false;
+            if let Some(rx) = update_rx.as_ref() {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        UpdateEvent::CheckComplete(res) => {
+                            finish_update_rx = true;
+                            match res {
+                                Ok(Some(info)) => {
+                                    update_ui.status = UpdateStatus::Available(info);
+                                    popover_needs_repaint = true;
+                                }
+                                Ok(None) => {
+                                    if update_manual_check {
+                                        update_ui.status = UpdateStatus::UpToDate;
+                                        popover_needs_repaint = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    if update_manual_check {
+                                        update_ui.status = UpdateStatus::Error(e);
+                                        popover_needs_repaint = true;
+                                    }
+                                }
+                            }
+                            update_manual_check = false;
+                        }
+                        UpdateEvent::DownloadProgress { downloaded, total } => {
+                            if let UpdateStatus::Downloading {
+                                downloaded: d,
+                                total: t,
+                                ..
+                            } = &mut update_ui.status
+                            {
+                                *d = downloaded;
+                                *t = total;
+                                popover_needs_repaint = true;
+                            }
+                        }
+                        UpdateEvent::ReadyToInstall { staged_exe, info } => {
+                            finish_update_rx = true;
+                            update_ui.status = UpdateStatus::Installing(info.version.clone());
+                            popover_needs_repaint = true;
+                            match std::env::current_exe()
+                                .map_err(|e| format!("Could not resolve current exe path: {e}"))
+                                .and_then(|target| launch_self_replace_and_relaunch(&staged_exe, &target))
+                            {
+                                Ok(()) => {
+                                    running = false;
+                                    PostQuitMessage(0);
+                                }
+                                Err(e) => {
+                                    update_ui.status = UpdateStatus::Error(e);
+                                }
+                            }
+                        }
+                        UpdateEvent::Failed(e) => {
+                            finish_update_rx = true;
+                            update_ui.status = UpdateStatus::Error(e);
+                            popover_needs_repaint = true;
+                        }
+                    }
+                }
+            }
+            if finish_update_rx {
+                update_rx = None;
+            }
+
             if popover.is_visible() {
                 let has_input = popover.has_pending_input();
                 let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
@@ -679,6 +758,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         enroll_notice.as_ref().map(|(s, _)| s.as_str()),
                         &camera_status,
                         auth_locked,
+                        &update_ui,
                     );
                     popover_needs_repaint = false;
                     flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
@@ -705,6 +785,30 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             &settings.hotkey_recenter.label,
                             &settings.hotkey_unlock.label,
                         );
+                    }
+                    if pa.check_updates {
+                        update_manual_check = true;
+                        update_ui.dismissed_tag = None;
+                        update_ui.status = UpdateStatus::Checking;
+                        update_rx = Some(spawn_check_thread());
+                        popover_needs_repaint = true;
+                    }
+                    if pa.start_update {
+                        if let UpdateStatus::Available(info) = update_ui.status.clone() {
+                            update_ui.status = UpdateStatus::Downloading {
+                                info: info.clone(),
+                                downloaded: 0,
+                                total: info.exe_size,
+                            };
+                            update_rx = Some(spawn_download_thread(info));
+                            popover_needs_repaint = true;
+                        }
+                    }
+                    if pa.dismiss_update {
+                        if let UpdateStatus::Available(info) = &update_ui.status {
+                            update_ui.dismissed_tag = Some(info.tag.clone());
+                            popover_needs_repaint = true;
+                        }
                     }
                     if pa.reset_defaults {
                         reset_settings_to_defaults(&mut settings, &mut engine);

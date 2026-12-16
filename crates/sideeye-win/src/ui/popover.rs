@@ -29,17 +29,19 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DPICHANGED, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, RegisterClassW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOP, MINMAXINFO,
+    SIZE_MINIMIZED, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::camera::CameraStatus;
@@ -49,9 +51,10 @@ use crate::settings::{
     MOD_FLAG_WIN,
 };
 
-const LOGICAL_WIDTH: f32 = 320.0;
-const BASE_LOGICAL_HEIGHT: f32 = 594.0;
-const MAX_LOGICAL_HEIGHT: f32 = 760.0;
+const DEFAULT_LOGICAL_WIDTH: f32 = 360.0;
+const DEFAULT_LOGICAL_HEIGHT: f32 = 640.0;
+const MIN_LOGICAL_WIDTH: f32 = 340.0;
+const MIN_LOGICAL_HEIGHT: f32 = 520.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaceAuthTag {
@@ -103,7 +106,9 @@ pub struct PopoverActions {
 struct SharedInput {
     events: Vec<Event>,
     raw_keys: Vec<RawKeyPress>,
-    deactivated: bool,
+    resized: Option<(u32, u32)>,
+    minimized: bool,
+    closed_requested: bool,
 }
 
 pub struct PopoverWindow {
@@ -116,12 +121,12 @@ pub struct PopoverWindow {
     renderer: Renderer,
     shared: Rc<RefCell<SharedInput>>,
     visible: bool,
-    shown_at: Instant,
+    has_positioned: bool,
     start_instant: Instant,
     dpi_scale: f32,
     current_phys_size: (u32, u32),
+    current_logical_width: f32,
     current_logical_height: f32,
-    last_content_height: f32,
     recording_hotkey: Option<HotkeySlot>,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
@@ -143,8 +148,8 @@ impl PopoverWindow {
         let shared = Rc::new(RefCell::new(SharedInput::default()));
         let hwnd = create_popover_hwnd(Rc::clone(&shared))?;
         let dpi_scale = unsafe { (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0) };
-        let phys_w = (LOGICAL_WIDTH * dpi_scale).round() as u32;
-        let phys_h = (BASE_LOGICAL_HEIGHT * dpi_scale).round() as u32;
+        let phys_w = (DEFAULT_LOGICAL_WIDTH * dpi_scale).round() as u32;
+        let phys_h = (DEFAULT_LOGICAL_HEIGHT * dpi_scale).round() as u32;
 
         let (device, context, swap_chain, rtv) = create_d3d_for_hwnd(hwnd, phys_w, phys_h)?;
         let renderer =
@@ -163,29 +168,52 @@ impl PopoverWindow {
             renderer,
             shared,
             visible: false,
-            shown_at: Instant::now(),
+            has_positioned: false,
             start_instant,
             dpi_scale,
             current_phys_size: (phys_w, phys_h),
-            current_logical_height: BASE_LOGICAL_HEIGHT,
-            last_content_height: BASE_LOGICAL_HEIGHT,
+            current_logical_width: DEFAULT_LOGICAL_WIDTH,
+            current_logical_height: DEFAULT_LOGICAL_HEIGHT,
             recording_hotkey: None,
             camera_tex: None,
             mirrored_buf: Vec::new(),
         })
     }
 
+    /// Synchronizes Win32 close (`X` -> hide to tray) and resize events.
+    /// Returns `Some(false)` if hotkey recording was aborted because the window closed.
+    pub fn sync_window_state(&mut self) -> Option<bool> {
+        let (closed, resized) = {
+            let mut s = self.shared.borrow_mut();
+            let closed = s.closed_requested;
+            s.closed_requested = false;
+            (closed, s.resized.take())
+        };
+        if closed {
+            self.hide();
+            if self.recording_hotkey.take().is_some() {
+                return Some(false);
+            }
+            return None;
+        }
+        if let Some((pw, ph)) = resized {
+            self.resize_swapchain(pw, ph);
+        }
+        None
+    }
+
     pub fn is_visible(&self) -> bool {
-        self.visible
+        self.visible && !self.shared.borrow().minimized
     }
 
     pub fn has_pending_input(&self) -> bool {
         let s = self.shared.borrow();
-        !s.events.is_empty() || !s.raw_keys.is_empty() || s.deactivated
+        !s.events.is_empty() || !s.raw_keys.is_empty() || s.resized.is_some() || s.closed_requested
     }
 
     pub fn toggle(&mut self) {
-        if self.visible {
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if self.visible && !iconic && !self.shared.borrow().minimized {
             self.hide();
         } else {
             self.show();
@@ -195,27 +223,33 @@ impl PopoverWindow {
     pub fn show(&mut self) {
         self.dpi_scale = unsafe { (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0) };
         self.egui_ctx.set_pixels_per_point(self.dpi_scale);
-        self.position_above_tray(self.current_logical_height, true);
+        if !self.has_positioned {
+            self.position_initial_above_tray();
+            self.has_positioned = true;
+        }
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.sync_client_size();
 
         let mut s = self.shared.borrow_mut();
-        s.deactivated = false;
+        s.closed_requested = false;
+        s.minimized = false;
         s.events.clear();
         s.raw_keys.clear();
         self.visible = true;
-        self.shown_at = Instant::now();
     }
 
     pub fn hide(&mut self) {
-        if !self.visible {
-            return;
-        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.visible = false;
     }
 
-    fn position_above_tray(&mut self, logical_h: f32, activate: bool) {
+    fn position_initial_above_tray(&mut self) {
         let mut work = RECT::default();
         unsafe {
             let _ = SystemParametersInfoW(
@@ -225,60 +259,91 @@ impl PopoverWindow {
                 Default::default(),
             );
         }
-        let margin = (12.0 * self.dpi_scale).round() as i32;
-        let max_phys_h = ((work.bottom - work.top) - margin * 2).max(300);
-        let phys_w = (LOGICAL_WIDTH * self.dpi_scale).round() as u32;
-        let phys_h = ((logical_h * self.dpi_scale).round() as i32).min(max_phys_h) as u32;
-        let actual_logical_h = phys_h as f32 / self.dpi_scale;
-        self.current_logical_height = actual_logical_h;
+        let dpi_u32 = (self.dpi_scale * 96.0).round() as u32;
+        let margin = (16.0 * self.dpi_scale).round() as i32;
+        let client_w = (DEFAULT_LOGICAL_WIDTH * self.dpi_scale).round() as i32;
+        let max_h = ((work.bottom - work.top) - margin * 2).max(400);
+        let client_h = ((DEFAULT_LOGICAL_HEIGHT * self.dpi_scale).round() as i32).min(max_h);
 
-        let x = (work.right - phys_w as i32 - margin).max(work.left + margin);
-        let y = (work.bottom - phys_h as i32 - margin).max(work.top + margin);
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        unsafe {
+            let _ = AdjustWindowRectExForDpi(
+                &mut wr,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                WINDOW_EX_STYLE::default(),
+                dpi_u32,
+            );
+        }
+        let outer_w = wr.right - wr.left;
+        let outer_h = wr.bottom - wr.top;
+        let x = (work.right - outer_w - margin).max(work.left + margin);
+        let y = (work.bottom - outer_h - margin).max(work.top + margin);
 
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                Some(HWND_TOP),
                 x,
                 y,
-                phys_w as i32,
-                phys_h as i32,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                outer_w,
+                outer_h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
-            if activate {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    fn sync_client_size(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let pw = (rc.right - rc.left).max(1) as u32;
+                let ph = (rc.bottom - rc.top).max(1) as u32;
+                self.resize_swapchain(pw, ph);
             }
         }
+    }
 
-        if (phys_w, phys_h) != self.current_phys_size {
-            unsafe {
-                self.context.OMSetRenderTargets(None, None);
-                self.context.Flush();
-            }
-            self.rtv = None;
-            unsafe {
-                if self
-                    .swap_chain
-                    .ResizeBuffers(
-                        0,
-                        phys_w.max(1),
-                        phys_h.max(1),
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        Default::default(),
-                    )
-                    .is_ok()
-                {
-                    if let Ok(backbuffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
-                        let mut new_rtv = None;
-                        if self
-                            .device
-                            .CreateRenderTargetView(&backbuffer, None, Some(&mut new_rtv))
-                            .is_ok()
-                        {
-                            self.rtv = new_rtv;
-                            self.current_phys_size = (phys_w, phys_h);
-                        }
+    fn resize_swapchain(&mut self, phys_w: u32, phys_h: u32) {
+        let phys_w = phys_w.max(1);
+        let phys_h = phys_h.max(1);
+        self.current_logical_width = phys_w as f32 / self.dpi_scale;
+        self.current_logical_height = phys_h as f32 / self.dpi_scale;
+
+        if (phys_w, phys_h) == self.current_phys_size {
+            return;
+        }
+        unsafe {
+            self.context.OMSetRenderTargets(None, None);
+            self.context.Flush();
+        }
+        self.rtv = None;
+        unsafe {
+            if self
+                .swap_chain
+                .ResizeBuffers(
+                    0,
+                    phys_w,
+                    phys_h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Default::default(),
+                )
+                .is_ok()
+            {
+                if let Ok(backbuffer) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
+                    let mut new_rtv = None;
+                    if self
+                        .device
+                        .CreateRenderTargetView(&backbuffer, None, Some(&mut new_rtv))
+                        .is_ok()
+                    {
+                        self.rtv = new_rtv;
+                        self.current_phys_size = (phys_w, phys_h);
                     }
                 }
             }
@@ -330,7 +395,10 @@ impl PopoverWindow {
         auth_locked: bool,
     ) -> PopoverActions {
         let mut actions = PopoverActions::default();
-        if !self.visible {
+        if let Some(msg) = self.sync_window_state() {
+            actions.hotkey_recording_active = Some(msg);
+        }
+        if !self.is_visible() {
             return actions;
         }
 
@@ -338,34 +406,11 @@ impl PopoverWindow {
         if (live_dpi - self.dpi_scale).abs() > 0.001 {
             self.dpi_scale = live_dpi;
             self.egui_ctx.set_pixels_per_point(self.dpi_scale);
-            self.position_above_tray(self.current_logical_height, false);
-        }
-
-        let show_auth_panel =
-            settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active;
-        let floor_h = if show_auth_panel {
-            BASE_LOGICAL_HEIGHT + 118.0
-        } else {
-            BASE_LOGICAL_HEIGHT
-        };
-        let desired_h = self.last_content_height.max(floor_h).clamp(BASE_LOGICAL_HEIGHT, MAX_LOGICAL_HEIGHT);
-        if (desired_h - self.current_logical_height).abs() > 4.0 {
-            self.position_above_tray(desired_h, false);
+            self.sync_client_size();
         }
 
         let (events, raw_keys) = {
             let mut s = self.shared.borrow_mut();
-            if s.deactivated && self.shown_at.elapsed().as_millis() > 150 {
-                s.deactivated = false;
-                s.raw_keys.clear();
-                drop(s);
-                if self.recording_hotkey.take().is_some() {
-                    actions.hotkey_recording_active = Some(false);
-                }
-                self.hide();
-                return actions;
-            }
-            s.deactivated = false;
             (
                 std::mem::take(&mut s.events),
                 std::mem::take(&mut s.raw_keys),
@@ -400,7 +445,7 @@ impl PopoverWindow {
         let mut raw_input = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(LOGICAL_WIDTH, self.current_logical_height),
+                Vec2::new(self.current_logical_width, self.current_logical_height),
             )),
             time: Some(self.start_instant.elapsed().as_secs_f64()),
             events,
@@ -414,7 +459,7 @@ impl PopoverWindow {
 
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
         let prev_recording = self.recording_hotkey;
-        let mut recorded_content_h = self.last_content_height;
+        let inner_w = (self.current_logical_width - 28.0).max(260.0);
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
@@ -424,8 +469,8 @@ impl PopoverWindow {
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui, |ui| {
-                    let scroll_out = egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.set_width(LOGICAL_WIDTH - 28.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(inner_w);
                         actions = draw_popover_ui(
                             ui,
                             settings,
@@ -441,11 +486,9 @@ impl PopoverWindow {
                             &mut self.recording_hotkey,
                         );
                     });
-                    recorded_content_h = scroll_out.content_size.y + 28.0;
                 });
         });
 
-        self.last_content_height = recorded_content_h;
         if recorded_hotkey_changed {
             actions.hotkeys_changed = true;
             actions.settings_changed = true;
@@ -724,25 +767,26 @@ fn draw_shoulder_surf_panel(
     settings: &mut Settings,
     actions: &mut PopoverActions,
 ) {
+    let panel_w = (ui.available_width() - 16.0).max(220.0);
     egui::Frame::new()
         .fill(Color32::from_rgb(38, 38, 42))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.set_width(276.0);
+            ui.set_width(panel_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.spacing_mut().slider_width = 272.0;
+            ui.spacing_mut().slider_width = panel_w - 4.0;
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Min proximity (Far..Close)")
+                    RichText::new("Min proximity")
                         .size(10.5)
                         .color(Color32::from_rgb(200, 200, 206)),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{:.3}", settings.intruder_min_area))
-                            .font(FontId::monospace(10.5))
+                        RichText::new(format_proximity_label(settings.intruder_min_area))
+                            .font(FontId::monospace(10.0))
                             .color(Color32::from_rgb(174, 174, 180)),
                     );
                 });
@@ -757,17 +801,22 @@ fn draw_shoulder_surf_panel(
             {
                 actions.settings_changed = true;
             }
+            ui.label(
+                RichText::new("Left: detect distant faces · Right: only close faces behind you")
+                    .size(9.5)
+                    .color(Color32::from_rgb(138, 138, 146)),
+            );
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Gaze angle cone (Direct..Wide)")
+                    RichText::new("Gaze angle cone")
                         .size(10.5)
                         .color(Color32::from_rgb(200, 200, 206)),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{}°", settings.intruder_max_gaze_deg.round() as i32))
-                            .font(FontId::monospace(10.5))
+                        RichText::new(format_gaze_cone_label(settings.intruder_max_gaze_deg))
+                            .font(FontId::monospace(10.0))
                             .color(Color32::from_rgb(174, 174, 180)),
                     );
                 });
@@ -782,6 +831,11 @@ fn draw_shoulder_surf_panel(
             {
                 actions.settings_changed = true;
             }
+            ui.label(
+                RichText::new("Left: straight at screen only · Right: catch wide side glances")
+                    .size(9.5)
+                    .color(Color32::from_rgb(138, 138, 146)),
+            );
 
             ui.horizontal(|ui| {
                 ui.label(
@@ -791,8 +845,8 @@ fn draw_shoulder_surf_panel(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{:.1}s", settings.intruder_confirm_secs))
-                            .font(FontId::monospace(10.5))
+                        RichText::new(format_dwell_label(settings.intruder_confirm_secs))
+                            .font(FontId::monospace(10.0))
                             .color(Color32::from_rgb(174, 174, 180)),
                     );
                 });
@@ -807,7 +861,49 @@ fn draw_shoulder_surf_panel(
             {
                 actions.settings_changed = true;
             }
+            ui.label(
+                RichText::new("Left: blur immediately · Right: ignore brief passersby")
+                    .size(9.5)
+                    .color(Color32::from_rgb(138, 138, 146)),
+            );
         });
+}
+
+fn format_proximity_label(area: f64) -> String {
+    let pct = area * 100.0;
+    let band = if area <= 0.012 {
+        "Far"
+    } else if area <= 0.024 {
+        "Close"
+    } else if area <= 0.038 {
+        "Medium"
+    } else {
+        "Very Close"
+    };
+    format!("{band} (~{pct:.1}% of frame)")
+}
+
+fn format_gaze_cone_label(deg: f64) -> String {
+    let rounded = deg.round() as i32;
+    let cue = if deg <= 24.0 {
+        "Strict"
+    } else if deg <= 38.0 {
+        "Direct"
+    } else {
+        "Wide"
+    };
+    format!("±{rounded}° ({cue})")
+}
+
+fn format_dwell_label(secs: f64) -> String {
+    let cue = if secs <= 0.4 {
+        "Instant"
+    } else if secs <= 1.0 {
+        "Quick"
+    } else {
+        "Walk-by safe"
+    };
+    format!("{secs:.1}s ({cue})")
 }
 
 fn draw_shortcuts_panel(
@@ -815,12 +911,13 @@ fn draw_shortcuts_panel(
     settings: &Settings,
     recording_hotkey: &mut Option<HotkeySlot>,
 ) {
+    let panel_w = (ui.available_width() - 16.0).max(220.0);
     egui::Frame::new()
         .fill(Color32::from_rgb(38, 38, 42))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.set_width(276.0);
+            ui.set_width(panel_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
             let rows = [
@@ -859,12 +956,13 @@ fn draw_authorized_faces_panel(
     enroll_notice: Option<&str>,
     actions: &mut PopoverActions,
 ) {
+    let panel_w = (ui.available_width() - 16.0).max(220.0);
     egui::Frame::new()
         .fill(Color32::from_rgb(38, 38, 42))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.set_width(276.0);
+            ui.set_width(panel_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
             if enrollment.active {
@@ -922,8 +1020,9 @@ fn draw_authorized_faces_panel(
                     .show(ui, |ui| {
                         for face in enrolled_faces.iter_mut() {
                             ui.horizontal(|ui| {
+                                let edit_w = (panel_w - 42.0).max(120.0);
                                 let resp = ui.add_sized(
-                                    Vec2::new(212.0, 20.0),
+                                    Vec2::new(edit_w, 20.0),
                                     egui::TextEdit::singleline(&mut face.label)
                                         .font(FontId::proportional(11.5))
                                         .frame(
@@ -967,7 +1066,7 @@ fn draw_authorized_faces_panel(
                     );
                 });
             });
-            ui.spacing_mut().slider_width = 272.0;
+            ui.spacing_mut().slider_width = panel_w - 4.0;
             if ui
                 .add(
                     egui::Slider::new(&mut settings.face_similarity_threshold, 0.30..=0.65)
@@ -1049,7 +1148,8 @@ fn draw_camera_preview(
     auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
 ) {
-    let size = Vec2::new(288.0, 216.0);
+    let preview_w = ui.available_width().max(240.0);
+    let size = Vec2::new(preview_w, preview_w * 0.75);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(12), Color32::BLACK);
@@ -1175,7 +1275,7 @@ fn draw_yaw_gauge(
     full_angle: f64,
 ) {
     let span = 60.0f32;
-    let width = 288.0f32;
+    let width = ui.available_width().max(240.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
     let bar = Rect::from_center_size(rect.center(), Vec2::new(width, 8.0));
     let scale = width / (span * 2.0);
@@ -1248,7 +1348,7 @@ fn labeled_slider(
                 );
             });
         });
-        ui.spacing_mut().slider_width = 288.0;
+        ui.spacing_mut().slider_width = ui.available_width().max(220.0);
         if ui
             .add(egui::Slider::new(value, range).show_value(false))
             .changed()
@@ -1337,14 +1437,14 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         let raw_state = Box::into_raw(state);
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WINDOW_EX_STYLE::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_POPUP,
+            WS_OVERLAPPEDWINDOW,
             0,
             0,
-            320,
-            BASE_LOGICAL_HEIGHT as i32,
+            DEFAULT_LOGICAL_WIDTH as i32,
+            DEFAULT_LOGICAL_HEIGHT as i32,
             None,
             None,
             Some(hinst),
@@ -1352,7 +1452,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         )
         .map_err(|e| {
             drop(Box::from_raw(raw_state));
-            format!("CreateWindowExW popover: {e}")
+            format!("CreateWindowExW window: {e}")
         })?;
 
         (*raw_state).hwnd = hwnd;
@@ -1407,12 +1507,38 @@ unsafe extern "system" fn popover_wndproc(
     };
 
     match msg {
-        WM_DPICHANGED => {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = (MIN_LOGICAL_WIDTH * dpi_scale).round() as i32;
+            mmi.ptMinTrackSize.y = (MIN_LOGICAL_HEIGHT * dpi_scale).round() as i32;
             LRESULT(0)
         }
-        WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                state.shared.borrow_mut().deactivated = true;
+        WM_SIZE => {
+            let mut s = state.shared.borrow_mut();
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                s.minimized = true;
+            } else {
+                s.minimized = false;
+                let w = (lparam.0 & 0xFFFF) as u32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if w > 0 && h > 0 {
+                    s.resized = Some((w, h));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            state.shared.borrow_mut().closed_requested = true;
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).max(1) as u32;
+                let h = (rc.bottom - rc.top).max(1) as u32;
+                state.shared.borrow_mut().resized = Some((w, h));
             }
             LRESULT(0)
         }
@@ -1659,7 +1785,7 @@ mod tests {
         let mut raw_probe = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(LOGICAL_WIDTH, BASE_LOGICAL_HEIGHT),
+                Vec2::new(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT),
             )),
             ..Default::default()
         };
@@ -1680,7 +1806,7 @@ mod tests {
                     )
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.set_width(LOGICAL_WIDTH - 28.0);
+                            ui.set_width(DEFAULT_LOGICAL_WIDTH - 28.0);
                             let _ = draw_popover_ui(
                                 ui,
                                 &mut settings.clone(),
@@ -1704,7 +1830,7 @@ mod tests {
             .iter()
             .find_map(|cs| find_label_y(&cs.shape, "Authorized faces only"))
             .expect("should locate Authorized faces only label");
-        let switch_center = Pos2::new(LOGICAL_WIDTH - 31.0, row_y);
+        let switch_center = Pos2::new(pop.current_logical_width - 31.0, row_y);
 
         let _ = pop.render(
             &mut settings,
@@ -1832,7 +1958,10 @@ mod tests {
             "toggle_switch returned false even though value flipped! This prevented auth_toggled & settings_changed from firing"
         );
 
-        // Also test live ResizeBuffers with visible window and camera texture during enrollment.
+        // Also test live ResizeBuffers on WM_SIZE with visible window and camera texture during enrollment.
+        let new_w = (460.0 * pop.dpi_scale).round() as u32;
+        let new_h = (700.0 * pop.dpi_scale).round() as u32;
+        pop.shared.borrow_mut().resized = Some((new_w, new_h));
         let enroll = EnrollmentProgress {
             active: true,
             label: "Face 1".to_string(),
@@ -1850,11 +1979,23 @@ mod tests {
             &CameraStatus::Active,
             false,
         );
-        assert!(
-            pop.current_phys_size.1 > initial_phys_h || pop.current_phys_size.1 >= 300,
-            "expected physical height update after auth panel opened"
-        );
-        assert!(pop.rtv.is_some(), "rtv missing after live resize");
+        assert_eq!(pop.current_phys_size, (new_w, new_h));
+        assert!(pop.current_phys_size.1 > initial_phys_h || pop.current_phys_size.1 >= 300);
+        assert!(pop.rtv.is_some(), "rtv missing after live WM_SIZE resize");
+
+        assert_eq!(format_proximity_label(0.018), "Close (~1.8% of frame)");
+        assert_eq!(format_proximity_label(0.030), "Medium (~3.0% of frame)");
+        assert_eq!(format_proximity_label(0.045), "Very Close (~4.5% of frame)");
+        assert_eq!(format_gaze_cone_label(32.0), "±32° (Direct)");
+        assert_eq!(format_dwell_label(0.8), "0.8s (Quick)");
+        assert_eq!(format_dwell_label(1.5), "1.5s (Walk-by safe)");
+
+        // Simulate WM_CLOSE (X button) hiding window into tray without quitting.
+        pop.shared.borrow_mut().closed_requested = true;
+        assert!(pop.sync_window_state().is_none());
+        assert!(!pop.is_visible(), "WM_CLOSE must hide window to tray");
+        pop.show();
+        assert!(pop.is_visible());
 
         // Verify hotkey recording captures modifier+key and cancels on Esc.
         pop.recording_hotkey = Some(HotkeySlot::Recenter);

@@ -1,0 +1,6 @@
+/target/
+/reference_mac/
+/.superpowers/
+**/*.rs.bk
+*.pdb
+*.log

@@ -35,15 +35,17 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, KillTimer,
-    LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, SIZE_MINIMIZED,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics, IsIconic,
+    KillTimer, LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HICON,
+    HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MINMAXINFO, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::camera::CameraStatus;
@@ -59,6 +61,7 @@ const DEFAULT_LOGICAL_HEIGHT: f32 = 640.0;
 const MIN_LOGICAL_WIDTH: f32 = 340.0;
 const MIN_LOGICAL_HEIGHT: f32 = 520.0;
 const RESIZE_TIMER_ID: usize = 1;
+const BRAND_64_RGBA: &[u8] = include_bytes!("../../assets/brand_64.rgba");
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaceAuthTag {
@@ -175,6 +178,7 @@ pub struct PopoverWindow {
     current_logical_height: f32,
     recording_hotkey: Option<HotkeySlot>,
     cached_snapshot: Option<RenderSnapshot>,
+    brand_tex: TextureHandle,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
 }
@@ -206,6 +210,11 @@ impl PopoverWindow {
         let egui_ctx = Context::default();
         egui_ctx.set_pixels_per_point(dpi_scale);
         configure_dark_theme(&egui_ctx);
+        let brand_tex = egui_ctx.load_texture(
+            "brand_logo",
+            ColorImage::from_rgba_unmultiplied([64, 64], BRAND_64_RGBA),
+            TextureOptions::LINEAR,
+        );
 
         Ok(Self {
             hwnd,
@@ -225,6 +234,7 @@ impl PopoverWindow {
             current_logical_height: DEFAULT_LOGICAL_HEIGHT,
             recording_hotkey: None,
             cached_snapshot: None,
+            brand_tex,
             camera_tex: None,
             mirrored_buf: Vec::new(),
         })
@@ -512,6 +522,7 @@ impl PopoverWindow {
             .or_default()
             .native_pixels_per_point = Some(self.dpi_scale);
 
+        let brand_tex_id = Some(self.brand_tex.id());
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
         let prev_recording = self.recording_hotkey;
         self.cached_snapshot = Some(RenderSnapshot {
@@ -549,6 +560,7 @@ impl PopoverWindow {
                             enroll_notice,
                             camera_status,
                             auth_locked,
+                            brand_tex_id,
                             cam_tex_id,
                             &mut self.recording_hotkey,
                             update_state,
@@ -604,6 +616,7 @@ impl PopoverWindow {
             return;
         };
         let mut recording = self.recording_hotkey;
+        let brand_tex_id = Some(self.brand_tex.id());
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
         let inner_w = (self.current_logical_width - 28.0).max(260.0);
 
@@ -643,6 +656,7 @@ impl PopoverWindow {
                             snap.enroll_notice.as_deref(),
                             &snap.camera_status,
                             snap.auth_locked,
+                            brand_tex_id,
                             cam_tex_id,
                             &mut recording,
                             &snap.update_state,
@@ -667,6 +681,7 @@ fn draw_popover_ui(
     enroll_notice: Option<&str>,
     camera_status: &CameraStatus,
     auth_locked: bool,
+    brand_tex_id: Option<egui::TextureId>,
     cam_tex_id: Option<egui::TextureId>,
     recording_hotkey: &mut Option<HotkeySlot>,
     update_state: &UpdateUiState,
@@ -676,7 +691,7 @@ fn draw_popover_ui(
 
     // 1. Header
     ui.horizontal(|ui| {
-        draw_mini_eye(ui, settings.enabled, output.reason);
+        draw_brand_header_icon(ui, brand_tex_id, settings.enabled, output.reason);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(
@@ -1268,21 +1283,44 @@ fn status_text(
     }
 }
 
-fn draw_mini_eye(ui: &mut egui::Ui, enabled: bool, reason: ShieldReason) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+fn draw_brand_header_icon(
+    ui: &mut egui::Ui,
+    brand_tex_id: Option<egui::TextureId>,
+    enabled: bool,
+    reason: ShieldReason,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
     let p = ui.painter();
-    let c = rect.center();
-    let color = if !enabled {
+    let dot_color = if !enabled {
         Color32::from_rgb(130, 130, 136)
     } else if reason == ShieldReason::Intruder {
         Color32::from_rgb(255, 69, 58)
     } else if reason != ShieldReason::None {
         Color32::from_rgb(255, 180, 0)
     } else {
-        Color32::WHITE
+        Color32::from_rgb(52, 211, 128)
     };
-    p.circle_stroke(c, 10.0, Stroke::new(1.8, color));
-    p.circle_filled(c, 4.0, color);
+
+    if let Some(tex_id) = brand_tex_id {
+        let tint = if enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_rgba_unmultiplied(180, 180, 190, 180)
+        };
+        p.image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+        let dot_center = rect.right_bottom() - Vec2::splat(4.0);
+        p.circle_filled(dot_center, 4.6, Color32::from_rgb(28, 28, 30));
+        p.circle_filled(dot_center, 3.2, dot_color);
+    } else {
+        let c = rect.center();
+        p.circle_stroke(c, 10.0, Stroke::new(1.8, dot_color));
+        p.circle_filled(c, 4.0, dot_color);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1761,19 +1799,42 @@ struct PopoverWndState {
     hwnd: HWND,
 }
 
+fn load_exe_icon(hinst: windows::Win32::Foundation::HINSTANCE, size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    }
+}
+
 fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String> {
     unsafe {
         let hinst: windows::Win32::Foundation::HINSTANCE =
             GetModuleHandleW(None).unwrap_or_default().into();
+        let big_sz = GetSystemMetrics(SM_CXICON).max(32);
+        let small_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+        let hicon_big = load_exe_icon(hinst, big_sz);
+        let hicon_sm = load_exe_icon(hinst, small_sz);
+
         let class_name = to_wide("SideEyePopoverWindow");
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popover_wndproc),
             hInstance: hinst,
+            hIcon: hicon_big,
+            hIconSm: hicon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         let title = to_wide("SideEye");
         let state = Box::new(PopoverWndState {
@@ -1802,6 +1863,23 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         })?;
 
         (*raw_state).hwnd = hwnd;
+
+        if !hicon_big.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(hicon_big.0 as isize)),
+            );
+        }
+        if !hicon_sm.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(hicon_sm.0 as isize)),
+            );
+        }
 
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -2233,6 +2311,7 @@ mod tests {
                                 &CameraStatus::Active,
                                 false,
                                 None,
+                                None,
                                 &mut None,
                                 &UpdateUiState::default(),
                             );
@@ -2472,6 +2551,11 @@ mod tests {
             IDC_ARROW
         );
         assert_ne!(egui_cursor_to_win32_id(egui::CursorIcon::Text), IDC_ARROW);
+        assert_eq!(BRAND_64_RGBA.len(), 64 * 64 * 4);
+        let hinst: windows::Win32::Foundation::HINSTANCE =
+            unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+        assert!(!load_exe_icon(hinst, 32).is_invalid(), "winresource icon resource ID 1 must load");
+        assert!(!load_exe_icon(hinst, 16).is_invalid(), "winresource small icon resource ID 1 must load");
 
         let mut pop = PopoverWindow::new(Instant::now()).expect("popover init");
         pop.show();
@@ -2553,6 +2637,7 @@ mod tests {
                                 None,
                                 &CameraStatus::Active,
                                 false,
+                                None,
                                 None,
                                 &mut None,
                                 &update_ui,

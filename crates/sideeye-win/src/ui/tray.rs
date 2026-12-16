@@ -160,69 +160,115 @@ impl TrayController {
     }
 }
 
+const BRAND_64_RGBA: &[u8] = include_bytes!("../../assets/brand_64.rgba");
+
+fn blend_rgba(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32) {
+    let sa = sa.clamp(0.0, 1.0);
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-4 {
+        return;
+    }
+    let inv = 1.0 - sa;
+    dst[0] = ((sr as f32 * sa + dst[0] as f32 * da * inv) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = ((sg as f32 * sa + dst[1] as f32 * da * inv) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = ((sb as f32 * sa + dst[2] as f32 * da * inv) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 fn build_tray_icon(status: TrayStatus) -> Result<Icon, String> {
+    const SRC_SIZE: usize = 64;
     const SIZE: usize = 32;
+    debug_assert_eq!(BRAND_64_RGBA.len(), SRC_SIZE * SRC_SIZE * 4);
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
-    let (fg, accent, slashed) = match status {
-        TrayStatus::Watching => ([245u8, 245, 247], [52u8, 199, 89], false),
-        TrayStatus::Shielded => ([255u8, 204, 0], [255u8, 149, 0], false),
-        TrayStatus::Intruder => ([255u8, 69, 58], [255u8, 59, 48], false),
-        TrayStatus::Paused => ([150u8, 150, 158], [120u8, 120, 128], true),
-        TrayStatus::NoCamera => ([255u8, 149, 0], [180u8, 100, 30], true),
+    let (opacity, dot_color) = match status {
+        TrayStatus::Watching => (1.0f32, [52u8, 211, 128]),
+        TrayStatus::Shielded => (1.0f32, [255u8, 190, 0]),
+        TrayStatus::Intruder => (1.0f32, [255u8, 69, 58]),
+        TrayStatus::Paused => (0.55f32, [142u8, 142, 150]),
+        TrayStatus::NoCamera => (0.70f32, [255u8, 149, 0]),
     };
 
+    // 2x2 area average from the 64x64 brand icon for crisp 32x32 taskbar tray rendering.
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let fx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
-            let fy = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
-
-            let upper = ((fx * fx + (fy + 0.55) * (fy + 0.55)).sqrt() - 1.02).abs();
-            let lower = ((fx * fx + (fy - 0.55) * (fy - 0.55)).sqrt() - 1.02).abs();
-            let inside_eye = (fx * fx + (fy + 0.55) * (fy + 0.55)).sqrt() < 1.02
-                && (fx * fx + (fy - 0.55) * (fy - 0.55)).sqrt() < 1.02;
-
-            let mut alpha = 0.0f32;
-            let mut color = fg;
-
-            if fx.abs() < 0.86 {
-                let d_outline = upper.min(lower);
-                if inside_eye || d_outline < 0.10 {
-                    let outline_a = (1.0 - (d_outline / 0.11).clamp(0.0, 1.0)).powf(0.8);
-                    alpha = alpha.max(outline_a);
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let sidx = ((y * 2 + sy) * SRC_SIZE + (x * 2 + sx)) * 4;
+                    let a = BRAND_64_RGBA[sidx + 3] as f32 / 255.0;
+                    sum_r += BRAND_64_RGBA[sidx] as f32 * a;
+                    sum_g += BRAND_64_RGBA[sidx + 1] as f32 * a;
+                    sum_b += BRAND_64_RGBA[sidx + 2] as f32 * a;
+                    sum_a += a;
                 }
             }
-
-            let r_pupil = (fx * fx + fy * fy).sqrt();
-            if inside_eye && r_pupil < 0.34 {
-                let p_a = ((0.34 - r_pupil) / 0.08).clamp(0.0, 1.0);
-                if p_a > alpha {
-                    alpha = p_a;
-                }
-                color = if r_pupil < 0.16 { accent } else { fg };
+            let dst_idx = (y * SIZE + x) * 4;
+            let avg_a = (sum_a * 0.25) * opacity;
+            if sum_a > 0.01 {
+                rgba[dst_idx] = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[dst_idx + 1] = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[dst_idx + 2] = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[dst_idx + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
+        }
+    }
 
-            if slashed {
-                let d_slash = ((fx + fy) * std::f32::consts::FRAC_1_SQRT_2).abs();
-                if (fx * fx + fy * fy).sqrt() < 0.92 && d_slash < 0.095 {
-                    let s_a = ((0.095 - d_slash) / 0.04).clamp(0.0, 1.0);
-                    if s_a > alpha {
-                        alpha = s_a;
-                        color = fg;
-                    }
-                }
+    // Crisp status badge dot in bottom-right corner.
+    let cx = 25.5f32;
+    let cy = 25.5f32;
+    for y in 18..SIZE {
+        for x in 18..SIZE {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let dst_idx = (y * SIZE + x) * 4;
+            if d < 5.6 {
+                let border_a = (5.6 - d).clamp(0.0, 1.0);
+                blend_rgba(&mut rgba[dst_idx..dst_idx + 4], 22, 22, 25, border_a);
             }
-
-            if alpha > 0.01 {
-                let idx = (y * SIZE + x) * 4;
-                rgba[idx] = color[0];
-                rgba[idx + 1] = color[1];
-                rgba[idx + 2] = color[2];
-                rgba[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            if d < 4.2 {
+                let dot_a = (4.2 - d).clamp(0.0, 1.0);
+                blend_rgba(
+                    &mut rgba[dst_idx..dst_idx + 4],
+                    dot_color[0],
+                    dot_color[1],
+                    dot_color[2],
+                    dot_a,
+                );
             }
         }
     }
 
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
         .map_err(|e| format!("Icon::from_rgba failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_tray_icons_for_all_statuses() {
+        assert_eq!(BRAND_64_RGBA.len(), 64 * 64 * 4);
+        for status in [
+            TrayStatus::Watching,
+            TrayStatus::Shielded,
+            TrayStatus::Intruder,
+            TrayStatus::Paused,
+            TrayStatus::NoCamera,
+        ] {
+            assert!(build_tray_icon(status).is_ok());
+        }
+    }
 }

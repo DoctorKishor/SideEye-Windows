@@ -217,6 +217,10 @@ impl PopoverWindow {
         }
 
         if (phys_w, phys_h) != self.current_phys_size {
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+                self.context.Flush();
+            }
             self.rtv = None;
             unsafe {
                 if self
@@ -951,9 +955,10 @@ fn labeled_slider(
 
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> bool {
     let size = Vec2::new(34.0, 18.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *on = !*on;
+        response.mark_changed();
     }
     let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
     let bg = Color32::from_rgb(
@@ -1269,5 +1274,223 @@ fn create_d3d_for_hwnd(
             .map_err(|e| format!("popover RTV: {e}"))?;
 
         Ok((device, context, swap_chain, rtv.unwrap()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sideeye_core::ShieldOutput;
+
+    #[test]
+    fn clicking_authorized_faces_toggle_reports_actions_and_resizes_cleanly() {
+        let mut pop = PopoverWindow::new(Instant::now()).expect("popover init");
+        pop.show();
+        let frame = vec![120u8; 640 * 480 * 3];
+        pop.update_camera_frame(&frame, 640, 480);
+
+        let mut settings = Settings::default();
+        let mut enrolled = Vec::new();
+        let output = ShieldOutput::CLEAR;
+
+        let initial_phys_h = pop.current_phys_size.1;
+
+        // First render to establish layout and locate the "Authorized faces only" toggle row.
+        fn find_label_y(shape: &egui::epaint::Shape, needle: &str) -> Option<f32> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text() == needle {
+                        Some(ts.pos.y + 8.0)
+                    } else {
+                        None
+                    }
+                }
+                egui::epaint::Shape::Vec(vec) => {
+                    vec.iter().find_map(|s| find_label_y(s, needle))
+                }
+                _ => None,
+            }
+        }
+
+        let probe_out = pop.egui_ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(LOGICAL_WIDTH, BASE_LOGICAL_HEIGHT),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(28, 28, 30))
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.set_width(LOGICAL_WIDTH - 28.0);
+                            let _ = draw_popover_ui(
+                                ui,
+                                &mut settings.clone(),
+                                &output,
+                                &[],
+                                &[],
+                                &mut enrolled.clone(),
+                                &EnrollmentProgress::default(),
+                                &CameraStatus::Active,
+                                false,
+                                None,
+                            );
+                        });
+                    });
+            },
+        );
+        let row_y = probe_out
+            .shapes
+            .iter()
+            .find_map(|cs| find_label_y(&cs.shape, "Authorized faces only"))
+            .expect("should locate Authorized faces only label");
+        let switch_center = Pos2::new(LOGICAL_WIDTH - 31.0, row_y);
+
+        let _ = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            &CameraStatus::Active,
+            false,
+        );
+
+        // Simulate a real click inside PopoverWindow::render on the "Authorized faces only" switch.
+        {
+            let mut s = pop.shared.borrow_mut();
+            s.events.push(Event::PointerMoved(switch_center));
+            s.events.push(Event::PointerButton {
+                pos: switch_center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let press_actions = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            &CameraStatus::Active,
+            false,
+        );
+        {
+            let mut s = pop.shared.borrow_mut();
+            s.events.push(Event::PointerButton {
+                pos: switch_center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let release_actions = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &EnrollmentProgress::default(),
+            &CameraStatus::Active,
+            false,
+        );
+        assert!(
+            settings.authorized_faces_only,
+            "clicking Authorized faces only switch in PopoverWindow should enable setting"
+        );
+        assert_eq!(
+            press_actions.auth_toggled.or(release_actions.auth_toggled),
+            Some(true),
+            "PopoverWindow::render must emit auth_toggled == Some(true)"
+        );
+        assert!(
+            press_actions.settings_changed || release_actions.settings_changed,
+            "PopoverWindow::render must emit settings_changed == true"
+        );
+
+        // Test direct toggle_switch unit contract as well.
+        let ctx = Context::default();
+        let mut val = false;
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = toggle_switch(ui, &mut val);
+            },
+        );
+        let mut reported_changed = false;
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0))),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(20.0, 15.0)),
+                    Event::PointerButton {
+                        pos: Pos2::new(20.0, 15.0),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                reported_changed |= toggle_switch(ui, &mut val);
+            },
+        );
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0))),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(20.0, 15.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                reported_changed |= toggle_switch(ui, &mut val);
+            },
+        );
+        assert!(val, "toggle_switch should flip bool on click");
+        assert!(
+            reported_changed,
+            "toggle_switch returned false even though value flipped! This prevented auth_toggled & settings_changed from firing"
+        );
+
+        // Also test live ResizeBuffers with visible window and camera texture during enrollment.
+        let enroll = EnrollmentProgress {
+            active: true,
+            label: "Face 1".to_string(),
+            collected: 1,
+            target: 5,
+        };
+        let _ = pop.render(
+            &mut settings,
+            &output,
+            &[],
+            &[],
+            &mut enrolled,
+            &enroll,
+            &CameraStatus::Active,
+            false,
+        );
+        assert!(
+            pop.current_phys_size.1 > initial_phys_h || pop.current_phys_size.1 >= 300,
+            "expected physical height update after auth panel opened"
+        );
+        assert!(pop.rtv.is_some(), "rtv missing after live resize");
     }
 }

@@ -12,6 +12,8 @@ static MOBILEFACENET_ONNX: &[u8] = include_bytes!("../assets/mobilefacenet.onnx"
 
 const MIN_CONFIDENCE: f32 = 0.5;
 const NMS_IOU_THRESHOLD: f32 = 0.3;
+pub const PRIMARY_NOSE_OFFSET_SKIP_RATIO: f32 = 0.18;
+pub const PRIMARY_VERT_OFFSET_SKIP_RATIO: f32 = 0.25;
 
 // Both width and height must be multiples of 32 for YuNet's FPN stride-32 upsample layers.
 pub const YUNET_INPUT_SIZE: (usize, usize) = (320, 320);
@@ -66,6 +68,8 @@ pub struct FaceDetector {
     yunet_tensor: Array4<f32>,
     whenet_tensor: Array4<f32>,
     embed_tensor: Array4<f32>,
+    scratch_raw: Vec<RawDetection>,
+    scratch_kept: Vec<RawDetection>,
 }
 
 impl FaceDetector {
@@ -76,7 +80,7 @@ impl FaceDetector {
             .map_err(|e| format!("ort opt level failed: {e}"))?
             .with_memory_pattern(false)
             .map_err(|e| format!("ort memory pattern failed: {e}"))?
-            .with_intra_threads(2)
+            .with_intra_threads(1)
             .map_err(|e| format!("ort intra threads failed: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("ort inter threads failed: {e}"))?
@@ -108,6 +112,8 @@ impl FaceDetector {
             yunet_tensor: Array4::<f32>::zeros((1, 3, YUNET_INPUT_SIZE.1, YUNET_INPUT_SIZE.0)),
             whenet_tensor: Array4::<f32>::zeros((1, 3, WHENET_SIZE, WHENET_SIZE)),
             embed_tensor: Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE)),
+            scratch_raw: Vec::with_capacity(64),
+            scratch_kept: Vec::with_capacity(16),
         })
     }
 
@@ -148,15 +154,19 @@ impl FaceDetector {
         Ok(emb)
     }
 
-    /// Detects faces in a tightly packed RGB24 image (`width * height * 3` bytes).
-    /// Always runs YuNet at `320x320` for sharp landmarks and runs `whenet.onnx`
-    /// on the cropped primary face bounding box for accurate ±65° 3D head pose.
-    pub fn detect(
+    /// Detects faces and head poses, skipping `whenet.onnx` on the primary face when
+    /// `!away_active`, `!popover_open`, no close secondary face is present, and landmarks
+    /// are squarely centered (`|horiz_ratio| < 0.18 && |vert_ratio| < 0.25`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_with_options(
         &mut self,
         rgb: &[u8],
         width: u32,
         height: u32,
-        _resting: bool,
+        away_active: bool,
+        popover_open: bool,
+        secondary_min_area: f64,
+        check_secondary_gaze: bool,
     ) -> Result<Vec<DetectedFace>, String> {
         if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
             return Ok(Vec::new());
@@ -179,7 +189,7 @@ impl FaceDetector {
             .run(ort::inputs![input_ref])
             .map_err(|e| format!("yunet inference failed: {e}"))?;
 
-        let mut raw = Vec::new();
+        self.scratch_raw.clear();
         for stride in [8usize, 16, 32] {
             let cls_name = format!("cls_{stride}");
             let obj_name = format!("obj_{stride}");
@@ -220,16 +230,17 @@ impl FaceDetector {
                 width as f32,
                 height as f32,
                 MIN_CONFIDENCE,
-                &mut raw,
+                &mut self.scratch_raw,
             );
         }
 
-        let kept = nms(raw, NMS_IOU_THRESHOLD);
-        let mut detected = Vec::with_capacity(kept.len());
+        nms_into(&mut self.scratch_raw, NMS_IOU_THRESHOLD, &mut self.scratch_kept);
         let src_w = width as f32;
         let src_h = height as f32;
+        let frame_area = (src_w * src_h).max(1.0);
 
-        let primary_idx = kept
+        let primary_idx = self
+            .scratch_kept
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
@@ -239,50 +250,54 @@ impl FaceDetector {
             })
             .map(|(i, _)| i);
 
-        for (idx, det) in kept.into_iter().enumerate() {
-            let sample = if Some(idx) == primary_idx {
-                fill_whenet_crop(
-                    rgb,
-                    width as usize,
-                    height as usize,
-                    &det,
-                    &mut self.whenet_tensor,
-                );
-                let whenet_ref = TensorRef::from_array_view(&self.whenet_tensor)
-                    .map_err(|e| format!("whenet TensorRef error: {e}"))?;
-                let pose_out = self
-                    .whenet
-                    .run(ort::inputs![whenet_ref])
-                    .map_err(|e| format!("whenet inference failed: {e}"))?;
-                let (_, pose_data) = pose_out[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| format!("whenet output extract failed: {e}"))?;
-                let (yaw, pitch, roll) = if pose_data.len() >= 3 {
-                    map_whenet_pose_to_sideeye(pose_data[0], pose_data[1], pose_data[2])
-                } else {
-                    estimate_pose_from_5kps(&det.kps, src_w as f64, src_h as f64)
-                };
-                let nx = (det.x1 / src_w).clamp(0.0, 1.0);
-                let ny = (det.y1 / src_h).clamp(0.0, 1.0);
-                let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
-                let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
-                let area = (nw * nh) as f64;
-                FaceSample::new(yaw, pitch, area).with_roll(roll)
-            } else {
-                let (yaw, pitch, _roll) =
-                    estimate_pose_from_5kps(&det.kps, src_w as f64, src_h as f64);
-                let nx = (det.x1 / src_w).clamp(0.0, 1.0);
-                let ny = (det.y1 / src_h).clamp(0.0, 1.0);
-                let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
-                let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
-                let area = (nw * nh) as f64;
-                FaceSample::new(yaw, pitch, area)
-            };
+        let has_close_secondary = self.scratch_kept.iter().enumerate().any(|(i, d)| {
+            Some(i) != primary_idx
+                && (((d.x2 - d.x1) * (d.y2 - d.y1)) / frame_area) as f64 >= secondary_min_area
+        });
 
+        let mut detected = Vec::with_capacity(self.scratch_kept.len());
+        let kept_len = self.scratch_kept.len();
+        for idx in 0..kept_len {
+            let det = self.scratch_kept[idx];
             let nx = (det.x1 / src_w).clamp(0.0, 1.0);
             let ny = (det.y1 / src_h).clamp(0.0, 1.0);
             let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
             let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
+            let area = (nw * nh) as f64;
+
+            let sample = if Some(idx) == primary_idx {
+                let (horiz_ratio, vert_ratio) = nose_offset_ratios(&det.kps);
+                let need_whenet = away_active
+                    || popover_open
+                    || has_close_secondary
+                    || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
+                    || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO;
+                if need_whenet {
+                    let (yaw, pitch, roll) = run_whenet_pose(
+                        &mut self.whenet,
+                        &mut self.whenet_tensor,
+                        rgb,
+                        width as usize,
+                        height as usize,
+                        &det,
+                    )?;
+                    FaceSample::new(yaw, pitch, area).with_roll(roll)
+                } else {
+                    FaceSample::new(0.0, 0.0, area)
+                }
+            } else if check_secondary_gaze && area >= secondary_min_area {
+                let (yaw, pitch, roll) = run_whenet_pose(
+                    &mut self.whenet,
+                    &mut self.whenet_tensor,
+                    rgb,
+                    width as usize,
+                    height as usize,
+                    &det,
+                )?;
+                FaceSample::new(yaw, pitch, area).with_roll(roll)
+            } else {
+                FaceSample::new(0.0, 0.0, area)
+            };
 
             let mut kps_norm = [[0.0f32; 2]; 5];
             for (i, slot) in kps_norm.iter_mut().enumerate() {
@@ -298,6 +313,64 @@ impl FaceDetector {
         }
 
         Ok(detected)
+    }
+
+    pub fn detect(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        resting: bool,
+    ) -> Result<Vec<DetectedFace>, String> {
+        self.detect_with_options(rgb, width, height, !resting, !resting, 0.018, true)
+    }
+}
+
+/// Computes horizontal `(nose_x - eye_mid_x) / eye_distance` and vertical `((nose_y - eye_mid_y) / face_h) - 0.50`
+/// from YuNet's 5 facial keypoints for lightweight centered-pose gating before running `whenet.onnx`.
+pub fn nose_offset_ratios(kps: &[[f32; 2]; 5]) -> (f32, f32) {
+    let re = kps[0];
+    let le = kps[1];
+    let nose = kps[2];
+    let rm = kps[3];
+    let lm = kps[4];
+
+    let eye_dist = (le[0] - re[0]).hypot(le[1] - re[1]).max(1.0);
+    let eye_mid_x = 0.5 * (re[0] + le[0]);
+    let eye_mid_y = 0.5 * (re[1] + le[1]);
+    let mouth_mid_y = 0.5 * (rm[1] + lm[1]);
+    let face_h = (mouth_mid_y - eye_mid_y).abs().max(eye_dist * 0.6).max(1.0);
+
+    let horiz = (nose[0] - eye_mid_x) / eye_dist;
+    let vert = ((nose[1] - eye_mid_y) / face_h) - 0.50;
+    (horiz, vert)
+}
+
+fn run_whenet_pose(
+    whenet: &mut Session,
+    whenet_tensor: &mut Array4<f32>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    det: &RawDetection,
+) -> Result<(f64, f64, f64), String> {
+    fill_whenet_crop(rgb, width, height, det, whenet_tensor);
+    let whenet_ref = TensorRef::from_array_view(&*whenet_tensor)
+        .map_err(|e| format!("whenet TensorRef error: {e}"))?;
+    let pose_out = whenet
+        .run(ort::inputs![whenet_ref])
+        .map_err(|e| format!("whenet inference failed: {e}"))?;
+    let (_, pose_data) = pose_out[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("whenet output extract failed: {e}"))?;
+    if pose_data.len() >= 3 {
+        Ok(map_whenet_pose_to_sideeye(
+            pose_data[0],
+            pose_data[1],
+            pose_data[2],
+        ))
+    } else {
+        Ok(estimate_pose_from_5kps(&det.kps, width as f64, height as f64))
     }
 }
 
@@ -675,10 +748,10 @@ fn decode_yunet_stride(
     }
 }
 
-fn nms(mut boxes: Vec<RawDetection>, iou_thresh: f32) -> Vec<RawDetection> {
+fn nms_into(boxes: &mut [RawDetection], iou_thresh: f32, kept: &mut Vec<RawDetection>) {
     boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut kept: Vec<RawDetection> = Vec::new();
-    for candidate in boxes {
+    kept.clear();
+    for &candidate in boxes.iter() {
         let suppressed = kept
             .iter()
             .any(|other| iou(&candidate, other) > iou_thresh);
@@ -689,6 +762,12 @@ fn nms(mut boxes: Vec<RawDetection>, iou_thresh: f32) -> Vec<RawDetection> {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn nms(mut boxes: Vec<RawDetection>, iou_thresh: f32) -> Vec<RawDetection> {
+    let mut kept = Vec::new();
+    nms_into(&mut boxes, iou_thresh, &mut kept);
     kept
 }
 
@@ -864,6 +943,30 @@ mod tests {
         assert!(pose.len() >= 3);
         let (yaw, pitch, roll) = map_whenet_pose_to_sideeye(pose[0], pose[1], pose[2]);
         assert!(yaw.is_finite() && pitch.is_finite() && roll.is_finite());
+    }
+
+    #[test]
+    fn nose_offset_ratio_stays_under_threshold_when_centered() {
+        let centered = [
+            [280.0, 200.0],
+            [360.0, 200.0],
+            [322.0, 240.0],
+            [295.0, 280.0],
+            [345.0, 280.0],
+        ];
+        let (h, v) = nose_offset_ratios(&centered);
+        assert!(h.abs() < PRIMARY_NOSE_OFFSET_SKIP_RATIO);
+        assert!(v.abs() < PRIMARY_VERT_OFFSET_SKIP_RATIO);
+
+        let turned = [
+            [280.0, 200.0],
+            [360.0, 200.0],
+            [344.0, 240.0],
+            [295.0, 280.0],
+            [345.0, 280.0],
+        ];
+        let (ht, _) = nose_offset_ratios(&turned);
+        assert!(ht.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO);
     }
 
     #[test]

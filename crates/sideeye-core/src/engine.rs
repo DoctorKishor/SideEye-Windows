@@ -71,6 +71,10 @@ impl ShieldEngine {
         self.away_sweep = None;
     }
 
+    pub fn is_away_active(&self) -> bool {
+        self.away_active
+    }
+
     /// Flags that the primary viewer failed face authorization, triggering full-screen shield.
     pub fn set_unauthorized_primary(&mut self, active: bool) {
         self.unauthorized_primary = active;
@@ -279,10 +283,11 @@ impl ShieldEngine {
             self.intruder_until = None;
             return false;
         }
-        if others
-            .iter()
-            .any(|face| face.area >= self.config.intruder_min_area)
-        {
+        if others.iter().any(|face| {
+            face.area >= self.config.intruder_min_area
+                && face.yaw.abs() <= self.config.intruder_max_gaze_deg
+                && face.pitch.abs() <= self.config.intruder_max_gaze_deg
+        }) {
             let since = self.intruder_since.unwrap_or(time);
             self.intruder_since = Some(since);
             if time - since >= self.config.intruder_confirm {

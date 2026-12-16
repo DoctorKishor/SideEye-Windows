@@ -239,6 +239,35 @@ fn tiny_background_face_is_ignored() {
 }
 
 #[test]
+fn passerby_looking_sideways_or_down_is_ignored() {
+    let mut e = calibrated();
+    e.config.intruder_min_area = 0.018;
+    e.config.intruder_max_gaze_deg = 32.0;
+    e.config.intruder_confirm = 0.8;
+    let mut t = 0.0;
+
+    // Close person walking past sideways (yaw = 48°) should be ignored.
+    let walking_past = FaceSample::new(48.0, 4.0, 0.03);
+    let out_yaw = run(&mut e, &mut t, &[me(0.0, 0.0), walking_past], 1.5);
+    assert_eq!(out_yaw.level, 0.0);
+
+    // Close person looking down at a phone (pitch = 40°) should be ignored.
+    let phone_gaze = FaceSample::new(5.0, 40.0, 0.03);
+    let out_pitch = run(&mut e, &mut t, &[me(0.0, 0.0), phone_gaze], 1.5);
+    assert_eq!(out_pitch.level, 0.0);
+
+    // Brief shoulder surfer shorter than dwell delay (0.8s) stays clear.
+    let surfer = FaceSample::new(10.0, 5.0, 0.03);
+    let brief = run(&mut e, &mut t, &[me(0.0, 0.0), surfer], 0.4);
+    assert_eq!(brief.level, 0.0);
+
+    // Sustained close gaze past dwell delay triggers Intruder.
+    let confirmed = run(&mut e, &mut t, &[me(0.0, 0.0), surfer], 0.6);
+    assert_eq!(confirmed.reason, ShieldReason::Intruder);
+    assert_eq!(confirmed.level, 1.0);
+}
+
+#[test]
 fn intruder_outranks_looking_away() {
     let mut e = calibrated();
     let mut t = 0.0;

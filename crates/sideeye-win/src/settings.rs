@@ -12,6 +12,91 @@ use windows::Win32::System::Registry::{
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "SideEye";
 
+pub const MOD_FLAG_ALT: u32 = 0x1;
+pub const MOD_FLAG_CTRL: u32 = 0x2;
+pub const MOD_FLAG_SHIFT: u32 = 0x4;
+pub const MOD_FLAG_WIN: u32 = 0x8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub modifiers: u32,
+    pub vk: u32,
+    pub label: String,
+}
+
+impl HotkeyBinding {
+    pub fn from_combo(modifiers: u32, vk: u32) -> Self {
+        Self {
+            modifiers,
+            vk,
+            label: format_hotkey_label(modifiers, vk),
+        }
+    }
+
+    pub fn default_recenter() -> Self {
+        Self::from_combo(MOD_FLAG_CTRL | MOD_FLAG_ALT, b'C' as u32)
+    }
+
+    pub fn default_pause() -> Self {
+        Self::from_combo(MOD_FLAG_CTRL | MOD_FLAG_ALT, b'S' as u32)
+    }
+
+    pub fn default_unlock() -> Self {
+        Self::from_combo(MOD_FLAG_CTRL | MOD_FLAG_ALT, b'U' as u32)
+    }
+}
+
+pub fn format_hotkey_label(modifiers: u32, vk: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if (modifiers & MOD_FLAG_CTRL) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (modifiers & MOD_FLAG_ALT) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (modifiers & MOD_FLAG_SHIFT) != 0 {
+        parts.push("Shift".to_string());
+    }
+    if (modifiers & MOD_FLAG_WIN) != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(vk_key_label(vk));
+    parts.join("+")
+}
+
+pub fn vk_key_label(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x20 => "Space".to_string(),
+        0x0D => "Enter".to_string(),
+        0x09 => "Tab".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PgUp".to_string(),
+        0x22 => "PgDn".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        _ => format!("Key(0x{vk:02X})"),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedCenter {
     pub yaw: f64,
@@ -57,6 +142,16 @@ pub struct Settings {
     pub authorized_faces_only: bool,
     /// Cosine similarity threshold (`0.30..=0.65`) for authorized face matching.
     pub face_similarity_threshold: f32,
+    /// Smallest extra face area fraction that counts as an intruder (`0.005..=0.050`).
+    pub intruder_min_area: f64,
+    /// Maximum |yaw| / |pitch| degrees for a secondary face to count as looking (`15.0..=65.0`).
+    pub intruder_max_gaze_deg: f64,
+    /// Continuous presence required before confirming an intruder (`0.1..=2.5` seconds).
+    pub intruder_confirm_secs: f64,
+    /// Custom global hotkeys.
+    pub hotkey_recenter: HotkeyBinding,
+    pub hotkey_pause: HotkeyBinding,
+    pub hotkey_unlock: HotkeyBinding,
     /// Manual recenter pose saved across launches.
     pub saved_center: Option<SavedCenter>,
 }
@@ -76,6 +171,12 @@ impl Default for Settings {
             start_with_windows: false,
             authorized_faces_only: false,
             face_similarity_threshold: 0.42,
+            intruder_min_area: 0.018,
+            intruder_max_gaze_deg: 32.0,
+            intruder_confirm_secs: 0.8,
+            hotkey_recenter: HotkeyBinding::default_recenter(),
+            hotkey_pause: HotkeyBinding::default_pause(),
+            hotkey_unlock: HotkeyBinding::default_unlock(),
             saved_center: None,
         }
     }
@@ -175,7 +276,11 @@ impl Settings {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        s.intruder_min_area = s.intruder_min_area.clamp(0.005, 0.050);
+        s.intruder_max_gaze_deg = s.intruder_max_gaze_deg.clamp(15.0, 65.0);
+        s.intruder_confirm_secs = s.intruder_confirm_secs.clamp(0.1, 2.5);
+        s
     }
 
     pub fn save_to_path(&self, path: &Path) {
@@ -192,6 +297,9 @@ impl Settings {
         cfg.look_away_enabled = self.look_away_enabled;
         cfg.absent_enabled = self.absent_enabled;
         cfg.intruder_enabled = self.intruder_enabled;
+        cfg.intruder_min_area = self.intruder_min_area;
+        cfg.intruder_max_gaze_deg = self.intruder_max_gaze_deg;
+        cfg.intruder_confirm = self.intruder_confirm_secs;
         cfg.directional_enabled = self.directional_blur;
         cfg.comfort_zone = self.comfort_zone;
         cfg.full_angle = self.comfort_zone + self.fade_distance;
@@ -307,8 +415,18 @@ mod tests {
         assert!(!s.start_with_windows);
         assert!(!s.authorized_faces_only);
         assert_eq!(s.face_similarity_threshold, 0.42);
+        assert_eq!(s.intruder_min_area, 0.018);
+        assert_eq!(s.intruder_max_gaze_deg, 32.0);
+        assert_eq!(s.intruder_confirm_secs, 0.8);
+        assert_eq!(s.hotkey_recenter.label, "Ctrl+Alt+C");
+        assert_eq!(s.hotkey_pause.label, "Ctrl+Alt+S");
+        assert_eq!(s.hotkey_unlock.label, "Ctrl+Alt+U");
         assert!(s.saved_center.is_none());
-        assert_eq!(s.engine_config().full_angle, 50.0);
+        let cfg = s.engine_config();
+        assert_eq!(cfg.full_angle, 50.0);
+        assert_eq!(cfg.intruder_min_area, 0.018);
+        assert_eq!(cfg.intruder_max_gaze_deg, 32.0);
+        assert_eq!(cfg.intruder_confirm, 0.8);
     }
 
     #[test]

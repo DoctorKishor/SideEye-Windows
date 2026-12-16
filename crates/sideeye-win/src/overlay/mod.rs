@@ -74,6 +74,10 @@ impl ShieldOverlayController {
         self.state.is_animating()
     }
 
+    pub fn is_clear(&self) -> bool {
+        !self.state.is_animating() && self.state.hiddenness() < 0.004
+    }
+
     pub fn set_multi_monitor(&mut self, enabled: bool) {
         if self.multi_monitor != enabled {
             self.multi_monitor = enabled;
@@ -131,7 +135,7 @@ impl ShieldOverlayController {
 
     fn apply(&mut self) {
         let hiddenness = self.state.hiddenness();
-        if hiddenness <= 0.0 {
+        if hiddenness <= 0.0 || (hiddenness < 0.004 && !self.state.is_animating()) {
             for s in &mut self.surfaces {
                 if s.visible {
                     unsafe {

@@ -20,8 +20,8 @@ use windows::Win32::System::Com::{
 
 pub const TARGET_WIDTH: u32 = 640;
 pub const TARGET_HEIGHT: u32 = 480;
-pub const FAST_INTERVAL_SECS: f64 = 0.025;
-pub const RESTING_INTERVAL_SECS: f64 = 0.09;
+pub const FAST_INTERVAL_SECS: f64 = 0.03;
+pub const RESTING_INTERVAL_SECS: f64 = 0.15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CameraStatus {
@@ -78,6 +78,10 @@ impl CameraCapture {
 
     pub fn set_fast_tracking(&self, fast: bool) {
         self.fast_tracking.store(fast, Ordering::Relaxed);
+    }
+
+    pub fn fast_tracking_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.fast_tracking)
     }
 
     pub fn is_running(&self) -> bool {
@@ -442,8 +446,8 @@ mod tests {
 
     #[test]
     fn adaptive_frame_intervals_match_reference() {
-        assert_eq!(min_frame_interval(true), 0.025);
-        assert_eq!(min_frame_interval(false), 0.09);
+        assert_eq!(min_frame_interval(true), 0.03);
+        assert_eq!(min_frame_interval(false), 0.15);
     }
 
     #[test]

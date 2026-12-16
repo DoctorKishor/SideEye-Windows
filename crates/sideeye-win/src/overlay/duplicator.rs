@@ -64,7 +64,7 @@ impl MonitorDuplicator {
                             let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
                             let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
 
-                            let mut dup = Self {
+                            let dup = Self {
                                 device,
                                 context,
                                 adapter,
@@ -76,7 +76,6 @@ impl MonitorDuplicator {
                                 height: h,
                                 has_frame: false,
                             };
-                            dup.recreate_duplication();
                             return Ok(dup);
                         }
                     }
@@ -102,6 +101,8 @@ impl MonitorDuplicator {
 
     pub fn release_duplication(&mut self) {
         self.duplication = None;
+        self.desktop_tex = None;
+        self.desktop_srv = None;
         self.has_frame = false;
     }
 

@@ -1,6 +1,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,9 +16,10 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
-    CREATESTRUCTW, GWLP_USERDATA, MSG, PM_REMOVE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCCREATE,
-    WM_NCDESTROY, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST,
+    WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
 };
 
 use crate::camera::{CameraCapture, CameraEvent, CameraStatus};
@@ -33,11 +36,14 @@ const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
+/// Cap popover UI repaints to ~25 fps while open.
+const POPOVER_FRAME_INTERVAL: Duration = Duration::from_millis(40);
+
 enum WorkerMsg {
     CameraStatus(CameraStatus),
     FrameResult {
         faces: Vec<DetectedFace>,
-        rgb: Vec<u8>,
+        rgb: Option<Vec<u8>>,
         width: u32,
         height: u32,
         time_secs: f64,
@@ -89,11 +95,17 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     if open_popover {
         popover.show();
     }
+    let popover_visible_flag = Arc::new(AtomicBool::new(popover.is_visible()));
 
     let mut log_file = if log_enabled { open_log_file() } else { None };
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
-    let worker_rx = spawn_detector_worker(cam_rx);
+    let fast_tracking_flag = camera.fast_tracking_flag();
+    let worker_rx = spawn_detector_worker(
+        cam_rx,
+        fast_tracking_flag,
+        Arc::clone(&popover_visible_flag),
+    );
     if !demo && settings.enabled {
         camera.start();
     }
@@ -104,6 +116,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut suspended = false;
     let mut running = true;
     let mut demo_idx = 0usize;
+    let mut last_popover_render = Instant::now() - POPOVER_FRAME_INTERVAL;
+    let mut popover_needs_repaint = popover.is_visible();
 
     let demo_steps: &[(f64, f64, ShieldReason, Option<SweepDirection>)] = &[
         (1.0, 0.35, ShieldReason::LookingAway, Some(SweepDirection::new(-1.0, 0.0))),
@@ -135,7 +149,6 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 break;
             }
 
-            // Coordinator window events (hotkeys, lock/sleep, display changes)
             if coord_events.display_changed {
                 coord_events.display_changed = false;
                 overlay.rebuild_monitors();
@@ -169,18 +182,25 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     &mut current_output,
                     &mut current_faces,
                 );
+                popover_needs_repaint = true;
             }
             if coord_events.recenter {
                 coord_events.recenter = false;
                 engine.recenter();
                 settings.set_saved_head_pose(engine.center);
                 settings.save();
+                popover_needs_repaint = true;
             }
 
-            // Tray actions
             for action in tray.poll_actions() {
                 match action {
-                    TrayAction::TogglePopover => popover.toggle(),
+                    TrayAction::TogglePopover => {
+                        popover.toggle();
+                        popover_visible_flag.store(popover.is_visible(), Ordering::Relaxed);
+                        if popover.is_visible() {
+                            popover_needs_repaint = true;
+                        }
+                    }
                     TrayAction::ToggleEnabled => {
                         settings.enabled = !settings.enabled;
                         settings.save();
@@ -194,11 +214,13 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             &mut current_output,
                             &mut current_faces,
                         );
+                        popover_needs_repaint = true;
                     }
                     TrayAction::Recenter => {
                         engine.recenter();
                         settings.set_saved_head_pose(engine.center);
                         settings.save();
+                        popover_needs_repaint = true;
                     }
                     TrayAction::Quit => {
                         running = false;
@@ -207,7 +229,6 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 }
             }
 
-            // Demo sequence
             if demo {
                 let elapsed = start_instant.elapsed().as_secs_f64();
                 while demo_idx < demo_steps.len() && elapsed >= demo_steps[demo_idx].0 {
@@ -216,6 +237,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     current_output.reason = reason;
                     overlay.set_target(level, reason, toward);
                     demo_idx += 1;
+                    popover_needs_repaint = true;
                 }
                 if elapsed >= 20.0 {
                     running = false;
@@ -223,11 +245,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 }
             }
 
-            // Camera + ONNX worker updates
             while let Ok(wmsg) = worker_rx.try_recv() {
                 match wmsg {
                     WorkerMsg::CameraStatus(st) => {
                         camera_status = st;
+                        popover_needs_repaint = true;
                     }
                     WorkerMsg::FrameResult {
                         faces,
@@ -243,17 +265,22 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             current_faces = faces;
 
                             if popover.is_visible() {
-                                popover.update_camera_frame(&rgb, width, height);
+                                if let Some(frame_rgb) = rgb.as_deref() {
+                                    popover.update_camera_frame(frame_rgb, width, height);
+                                }
+                                popover_needs_repaint = true;
                             }
 
+                            let deviation = match (output.yaw_offset, output.pitch_offset) {
+                                (Some(y), Some(p)) => {
+                                    y.abs().max(p.abs() * engine.config.pitch_weight)
+                                }
+                                _ => f64::INFINITY,
+                            };
                             let resting = output.level == 0.0
                                 && !output.calibrating
-                                && output
-                                    .yaw_offset
-                                    .map_or(false, |y| y.abs() < settings.comfort_zone * 0.4)
-                                && output
-                                    .pitch_offset
-                                    .map_or(false, |p| p.abs() < settings.comfort_zone * 0.3);
+                                && samples.len() == 1
+                                && deviation <= settings.comfort_zone * 0.5;
                             camera.set_fast_tracking(!samples.is_empty() && !resting);
 
                             if let Some(file) = log_file.as_mut() {
@@ -266,43 +293,56 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 }
             }
 
-            overlay.tick();
+            // Zero-work idle overlay: skip ticking & desktop duplication completely when clear.
+            if !overlay.is_clear() {
+                overlay.tick();
+            }
 
             if popover.is_visible() {
-                let pa = popover.render(
-                    &mut settings,
-                    &current_output,
-                    &current_faces,
-                    &camera_status,
-                );
-                if pa.multi_monitor_changed {
-                    overlay.set_multi_monitor(settings.multi_monitor);
-                }
-                if pa.autostart_changed {
-                    crate::settings::sync_autostart(settings.start_with_windows);
-                }
-                if pa.settings_changed {
-                    settings.save();
-                    apply_active_state(
-                        &settings,
-                        suspended,
-                        demo,
-                        &mut camera,
-                        &mut overlay,
-                        &mut engine,
-                        &mut current_output,
-                        &mut current_faces,
+                let has_input = popover.has_pending_input();
+                let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
+                if has_input || (popover_needs_repaint && due) || due {
+                    let pa = popover.render(
+                        &mut settings,
+                        &current_output,
+                        &current_faces,
+                        &camera_status,
                     );
+                    last_popover_render = Instant::now();
+                    popover_needs_repaint = false;
+                    popover_visible_flag.store(popover.is_visible(), Ordering::Relaxed);
+
+                    if pa.multi_monitor_changed {
+                        overlay.set_multi_monitor(settings.multi_monitor);
+                    }
+                    if pa.autostart_changed {
+                        crate::settings::sync_autostart(settings.start_with_windows);
+                    }
+                    if pa.settings_changed {
+                        settings.save();
+                        apply_active_state(
+                            &settings,
+                            suspended,
+                            demo,
+                            &mut camera,
+                            &mut overlay,
+                            &mut engine,
+                            &mut current_output,
+                            &mut current_faces,
+                        );
+                    }
+                    if pa.recenter {
+                        engine.recenter();
+                        settings.set_saved_head_pose(engine.center);
+                        settings.save();
+                    }
+                    if pa.quit {
+                        running = false;
+                        PostQuitMessage(0);
+                    }
                 }
-                if pa.recenter {
-                    engine.recenter();
-                    settings.set_saved_head_pose(engine.center);
-                    settings.save();
-                }
-                if pa.quit {
-                    running = false;
-                    PostQuitMessage(0);
-                }
+            } else {
+                popover_visible_flag.store(false, Ordering::Relaxed);
             }
 
             let cam_unavailable = matches!(camera_status, CameraStatus::Unavailable(_));
@@ -312,12 +352,14 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 current_output.reason,
             ));
 
-            let sleep_ms = if overlay.is_animating() || popover.is_visible() {
+            let wait_ms = if !overlay.is_clear() {
                 16
+            } else if popover.is_visible() {
+                33
             } else {
-                30
+                50
             };
-            thread::sleep(Duration::from_millis(sleep_ms));
+            let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
 
         camera.stop();
@@ -353,12 +395,15 @@ fn apply_active_state(
         overlay.clear();
         *current_output = ShieldOutput::CLEAR;
         current_faces.clear();
-        // Reset timing state so pausing/locking doesn't trigger absence on resume.
         *engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
     }
 }
 
-fn spawn_detector_worker(cam_rx: Receiver<CameraEvent>) -> Receiver<WorkerMsg> {
+fn spawn_detector_worker(
+    cam_rx: Receiver<CameraEvent>,
+    fast_tracking: Arc<AtomicBool>,
+    popover_visible: Arc<AtomicBool>,
+) -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::sync_channel(4);
     thread::Builder::new()
         .name("sideeye-detector".to_string())
@@ -377,15 +422,21 @@ fn spawn_detector_worker(cam_rx: Receiver<CameraEvent>) -> Receiver<WorkerMsg> {
                         let _ = tx.send(WorkerMsg::CameraStatus(st));
                     }
                     CameraEvent::Frame(frame) => {
+                        let resting = !fast_tracking.load(Ordering::Relaxed);
                         let faces = if let Some(det) = detector.as_mut() {
-                            det.detect(&frame.rgb, frame.width, frame.height)
+                            det.detect(&frame.rgb, frame.width, frame.height, resting)
                                 .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
+                        let send_rgb = if popover_visible.load(Ordering::Relaxed) {
+                            Some(frame.rgb)
+                        } else {
+                            None
+                        };
                         let _ = tx.try_send(WorkerMsg::FrameResult {
                             faces,
-                            rgb: frame.rgb,
+                            rgb: send_rgb,
                             width: frame.width,
                             height: frame.height,
                             time_secs: frame.time_secs,

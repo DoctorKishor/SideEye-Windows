@@ -28,14 +28,16 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DPICHANGED, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::camera::CameraStatus;
@@ -110,6 +112,9 @@ impl Drop for PopoverWindow {
 
 impl PopoverWindow {
     pub fn new(start_instant: Instant) -> Result<Self, String> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let shared = Rc::new(RefCell::new(SharedInput::default()));
         let hwnd = create_popover_hwnd(Rc::clone(&shared))?;
         let dpi_scale = unsafe { (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0) };
@@ -120,6 +125,7 @@ impl PopoverWindow {
         let renderer =
             Renderer::new(&device).map_err(|e| format!("egui-directx11 Renderer::new: {e}"))?;
         let egui_ctx = Context::default();
+        egui_ctx.set_pixels_per_point(dpi_scale);
         configure_dark_theme(&egui_ctx);
 
         Ok(Self {
@@ -161,6 +167,7 @@ impl PopoverWindow {
 
     pub fn show(&mut self) {
         self.dpi_scale = unsafe { (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0) };
+        self.egui_ctx.set_pixels_per_point(self.dpi_scale);
         self.position_above_tray(self.current_logical_height, true);
 
         let mut s = self.shared.borrow_mut();
@@ -290,6 +297,7 @@ impl PopoverWindow {
         auth_tags: &[FaceAuthTag],
         enrolled_faces: &mut [EnrolledFace],
         enrollment: &EnrollmentProgress,
+        enroll_notice: Option<&str>,
         camera_status: &CameraStatus,
         auth_locked: bool,
     ) -> PopoverActions {
@@ -298,12 +306,23 @@ impl PopoverWindow {
             return actions;
         }
 
+        let live_dpi = unsafe { (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0) };
+        if (live_dpi - self.dpi_scale).abs() > 0.001 {
+            self.dpi_scale = live_dpi;
+            self.egui_ctx.set_pixels_per_point(self.dpi_scale);
+            self.position_above_tray(self.current_logical_height, false);
+        }
+
         let show_auth_panel =
             settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active;
+        let list_extra = if enrolled_faces.is_empty() {
+            0.0
+        } else {
+            (enrolled_faces.len() as f32 * 26.0).min(110.0)
+        };
+        let notice_extra = if enroll_notice.is_some() { 20.0 } else { 0.0 };
         let desired_h = if show_auth_panel {
-            BASE_LOGICAL_HEIGHT
-                + 118.0
-                + (enrolled_faces.len().clamp(0, 4) as f32 * 26.0)
+            BASE_LOGICAL_HEIGHT + 118.0 + list_extra + notice_extra
         } else {
             BASE_LOGICAL_HEIGHT
         };
@@ -323,7 +342,8 @@ impl PopoverWindow {
             std::mem::take(&mut s.events)
         };
 
-        let raw_input = RawInput {
+        self.egui_ctx.set_pixels_per_point(self.dpi_scale);
+        let mut raw_input = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 Vec2::new(LOGICAL_WIDTH, self.current_logical_height),
@@ -332,6 +352,11 @@ impl PopoverWindow {
             events,
             ..Default::default()
         };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.dpi_scale);
 
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
 
@@ -353,6 +378,7 @@ impl PopoverWindow {
                             auth_tags,
                             enrolled_faces,
                             enrollment,
+                            enroll_notice,
                             camera_status,
                             auth_locked,
                             cam_tex_id,
@@ -374,7 +400,7 @@ impl PopoverWindow {
                     &self.egui_ctx,
                     renderer_output,
                 );
-                let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+                let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             }
         }
 
@@ -391,6 +417,7 @@ fn draw_popover_ui(
     auth_tags: &[FaceAuthTag],
     enrolled_faces: &mut [EnrolledFace],
     enrollment: &EnrollmentProgress,
+    enroll_notice: Option<&str>,
     camera_status: &CameraStatus,
     auth_locked: bool,
     cam_tex_id: Option<egui::TextureId>,
@@ -498,6 +525,7 @@ fn draw_popover_ui(
             settings,
             enrolled_faces,
             enrollment,
+            enroll_notice,
             &mut actions,
         );
     }
@@ -587,6 +615,7 @@ fn draw_authorized_faces_panel(
     settings: &mut Settings,
     enrolled_faces: &mut [EnrolledFace],
     enrollment: &EnrollmentProgress,
+    enroll_notice: Option<&str>,
     actions: &mut PopoverActions,
 ) {
     egui::Frame::new()
@@ -637,26 +666,49 @@ fn draw_authorized_faces_panel(
                 });
             }
 
-            for face in enrolled_faces.iter_mut() {
-                ui.horizontal(|ui| {
-                    let resp = ui.add_sized(
-                        Vec2::new(226.0, 20.0),
-                        egui::TextEdit::singleline(&mut face.label)
-                            .font(FontId::proportional(11.5))
-                            .frame(egui::Frame::new().fill(Color32::from_rgb(48, 48, 54)).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::symmetric(6, 2))),
-                    );
-                    if resp.changed() {
-                        actions.faces_renamed = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button(RichText::new("×").color(Color32::from_rgb(255, 95, 85)))
-                            .clicked()
-                        {
-                            actions.remove_face_id = Some(face.id);
+            if let Some(notice) = enroll_notice {
+                ui.label(
+                    RichText::new(notice)
+                        .size(10.5)
+                        .color(Color32::from_rgb(100, 210, 125)),
+                );
+            }
+
+            if !enrolled_faces.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("authorized_faces_list")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for face in enrolled_faces.iter_mut() {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add_sized(
+                                    Vec2::new(212.0, 20.0),
+                                    egui::TextEdit::singleline(&mut face.label)
+                                        .font(FontId::proportional(11.5))
+                                        .frame(
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgb(48, 48, 54))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(egui::Margin::symmetric(6, 2)),
+                                        ),
+                                );
+                                if resp.changed() {
+                                    actions.faces_renamed = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(
+                                            RichText::new("×")
+                                                .color(Color32::from_rgb(255, 95, 85)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.remove_face_id = Some(face.id);
+                                    }
+                                });
+                            });
                         }
                     });
-                });
             }
 
             // Match strictness slider (0.30..=0.65)
@@ -1101,6 +1153,9 @@ unsafe extern "system" fn popover_wndproc(
     };
 
     match msg {
+        WM_DPICHANGED => {
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 state.shared.borrow_mut().deactivated = true;
@@ -1312,14 +1367,21 @@ mod tests {
             }
         }
 
+        let mut raw_probe = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(LOGICAL_WIDTH, BASE_LOGICAL_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        raw_probe
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(pop.dpi_scale);
+
         let probe_out = pop.egui_ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(LOGICAL_WIDTH, BASE_LOGICAL_HEIGHT),
-                )),
-                ..Default::default()
-            },
+            raw_probe,
             |ui| {
                 egui::CentralPanel::default()
                     .frame(
@@ -1338,6 +1400,7 @@ mod tests {
                                 &[],
                                 &mut enrolled.clone(),
                                 &EnrollmentProgress::default(),
+                                None,
                                 &CameraStatus::Active,
                                 false,
                                 None,
@@ -1360,8 +1423,15 @@ mod tests {
             &[],
             &mut enrolled,
             &EnrollmentProgress::default(),
+            None,
             &CameraStatus::Active,
             false,
+        );
+        assert!(
+            (pop.egui_ctx.pixels_per_point() - pop.dpi_scale).abs() < 1e-4,
+            "egui_ctx pixels_per_point ({}) must match monitor dpi_scale ({})",
+            pop.egui_ctx.pixels_per_point(),
+            pop.dpi_scale
         );
 
         // Simulate a real click inside PopoverWindow::render on the "Authorized faces only" switch.
@@ -1382,6 +1452,7 @@ mod tests {
             &[],
             &mut enrolled,
             &EnrollmentProgress::default(),
+            None,
             &CameraStatus::Active,
             false,
         );
@@ -1401,6 +1472,7 @@ mod tests {
             &[],
             &mut enrolled,
             &EnrollmentProgress::default(),
+            None,
             &CameraStatus::Active,
             false,
         );
@@ -1484,6 +1556,7 @@ mod tests {
             &[],
             &mut enrolled,
             &enroll,
+            Some("Already enrolled as Kishor"),
             &CameraStatus::Active,
             false,
         );

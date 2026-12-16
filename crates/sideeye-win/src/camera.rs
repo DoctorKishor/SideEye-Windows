@@ -20,8 +20,10 @@ use windows::Win32::System::Com::{
 
 pub const TARGET_WIDTH: u32 = 640;
 pub const TARGET_HEIGHT: u32 = 480;
-pub const FAST_INTERVAL_SECS: f64 = 0.03;
-pub const RESTING_INTERVAL_SECS: f64 = 0.15;
+/// 30 fps when popover is open or head deviation exceeds 35% of comfort zone.
+pub const FAST_INTERVAL_SECS: f64 = 0.033;
+/// 15 fps resting cadence when user is centered and popover is closed.
+pub const RESTING_INTERVAL_SECS: f64 = 0.066;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CameraStatus {
@@ -446,8 +448,8 @@ mod tests {
 
     #[test]
     fn adaptive_frame_intervals_match_reference() {
-        assert_eq!(min_frame_interval(true), 0.03);
-        assert_eq!(min_frame_interval(false), 0.15);
+        assert_eq!(min_frame_interval(true), 0.033);
+        assert_eq!(min_frame_interval(false), 0.066);
     }
 
     #[test]

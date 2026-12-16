@@ -7,14 +7,15 @@ use ort::value::TensorRef;
 use sideeye_core::FaceSample;
 
 static YUNET_ONNX: &[u8] = include_bytes!("../assets/yunet.onnx");
+static WHENET_ONNX: &[u8] = include_bytes!("../assets/whenet.onnx");
 static MOBILEFACENET_ONNX: &[u8] = include_bytes!("../assets/mobilefacenet.onnx");
 
 const MIN_CONFIDENCE: f32 = 0.5;
 const NMS_IOU_THRESHOLD: f32 = 0.3;
 
 // Both width and height must be multiples of 32 for YuNet's FPN stride-32 upsample layers.
-pub const ACTIVE_INPUT_SIZE: (usize, usize) = (320, 256);
-pub const RESTING_INPUT_SIZE: (usize, usize) = (160, 128);
+pub const YUNET_INPUT_SIZE: (usize, usize) = (320, 320);
+const WHENET_SIZE: usize = 224;
 const EMBED_SIZE: usize = 112;
 
 /// Canonical ArcFace/MobileFaceNet 112x112 destination landmarks:
@@ -60,9 +61,10 @@ struct RawDetection {
 pub struct FaceDetector {
     _env: Environment,
     yunet: Session,
+    whenet: Session,
     embedder: Session,
-    active_tensor: Array4<f32>,
-    resting_tensor: Array4<f32>,
+    yunet_tensor: Array4<f32>,
+    whenet_tensor: Array4<f32>,
     embed_tensor: Array4<f32>,
 }
 
@@ -74,7 +76,7 @@ impl FaceDetector {
             .map_err(|e| format!("ort opt level failed: {e}"))?
             .with_memory_pattern(false)
             .map_err(|e| format!("ort memory pattern failed: {e}"))?
-            .with_intra_threads(1)
+            .with_intra_threads(2)
             .map_err(|e| format!("ort intra threads failed: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| format!("ort inter threads failed: {e}"))?
@@ -95,14 +97,16 @@ impl FaceDetector {
             .map_err(|e| format!("ort init failed: {e}"))?;
 
         let yunet = Self::build_cpu_session(&env, YUNET_ONNX)?;
+        let whenet = Self::build_cpu_session(&env, WHENET_ONNX)?;
         let embedder = Self::build_cpu_session(&env, MOBILEFACENET_ONNX)?;
 
         Ok(Self {
             _env: env,
             yunet,
+            whenet,
             embedder,
-            active_tensor: Array4::<f32>::zeros((1, 3, ACTIVE_INPUT_SIZE.1, ACTIVE_INPUT_SIZE.0)),
-            resting_tensor: Array4::<f32>::zeros((1, 3, RESTING_INPUT_SIZE.1, RESTING_INPUT_SIZE.0)),
+            yunet_tensor: Array4::<f32>::zeros((1, 3, YUNET_INPUT_SIZE.1, YUNET_INPUT_SIZE.0)),
+            whenet_tensor: Array4::<f32>::zeros((1, 3, WHENET_SIZE, WHENET_SIZE)),
             embed_tensor: Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE)),
         })
     }
@@ -145,35 +149,30 @@ impl FaceDetector {
     }
 
     /// Detects faces in a tightly packed RGB24 image (`width * height * 3` bytes).
-    /// Runs YuNet at `160x120` when `resting == true` and `320x240` when `resting == false`.
+    /// Always runs YuNet at `320x320` for sharp landmarks and runs `whenet.onnx`
+    /// on the cropped primary face bounding box for accurate ±65° 3D head pose.
     pub fn detect(
         &mut self,
         rgb: &[u8],
         width: u32,
         height: u32,
-        resting: bool,
+        _resting: bool,
     ) -> Result<Vec<DetectedFace>, String> {
         if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
             return Ok(Vec::new());
         }
 
-        let (dst_w, dst_h, tensor) = if resting {
-            (
-                RESTING_INPUT_SIZE.0,
-                RESTING_INPUT_SIZE.1,
-                &mut self.resting_tensor,
-            )
-        } else {
-            (
-                ACTIVE_INPUT_SIZE.0,
-                ACTIVE_INPUT_SIZE.1,
-                &mut self.active_tensor,
-            )
-        };
+        let (dst_w, dst_h) = YUNET_INPUT_SIZE;
+        let scale = fill_yunet_bgr_tensor(
+            rgb,
+            width as usize,
+            height as usize,
+            dst_w,
+            dst_h,
+            &mut self.yunet_tensor,
+        );
 
-        let scale = fill_yunet_bgr_tensor(rgb, width as usize, height as usize, dst_w, dst_h, tensor);
-
-        let input_ref = TensorRef::from_array_view(&*tensor)
+        let input_ref = TensorRef::from_array_view(&self.yunet_tensor)
             .map_err(|e| format!("yunet TensorRef error: {e}"))?;
         let outputs = self
             .yunet
@@ -230,14 +229,60 @@ impl FaceDetector {
         let src_w = width as f32;
         let src_h = height as f32;
 
-        for det in kept {
-            let (yaw, pitch, _roll) = estimate_pose_from_5kps(&det.kps, src_w as f64, src_h as f64);
+        let primary_idx = kept
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let aa = (a.x2 - a.x1) * (a.y2 - a.y1);
+                let ab = (b.x2 - b.x1) * (b.y2 - b.y1);
+                aa.total_cmp(&ab)
+            })
+            .map(|(i, _)| i);
+
+        for (idx, det) in kept.into_iter().enumerate() {
+            let sample = if Some(idx) == primary_idx {
+                fill_whenet_crop(
+                    rgb,
+                    width as usize,
+                    height as usize,
+                    &det,
+                    &mut self.whenet_tensor,
+                );
+                let whenet_ref = TensorRef::from_array_view(&self.whenet_tensor)
+                    .map_err(|e| format!("whenet TensorRef error: {e}"))?;
+                let pose_out = self
+                    .whenet
+                    .run(ort::inputs![whenet_ref])
+                    .map_err(|e| format!("whenet inference failed: {e}"))?;
+                let (_, pose_data) = pose_out[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("whenet output extract failed: {e}"))?;
+                let (yaw, pitch, roll) = if pose_data.len() >= 3 {
+                    map_whenet_pose_to_sideeye(pose_data[0], pose_data[1], pose_data[2])
+                } else {
+                    estimate_pose_from_5kps(&det.kps, src_w as f64, src_h as f64)
+                };
+                let nx = (det.x1 / src_w).clamp(0.0, 1.0);
+                let ny = (det.y1 / src_h).clamp(0.0, 1.0);
+                let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
+                let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
+                let area = (nw * nh) as f64;
+                FaceSample::new(yaw, pitch, area).with_roll(roll)
+            } else {
+                let (yaw, pitch, _roll) =
+                    estimate_pose_from_5kps(&det.kps, src_w as f64, src_h as f64);
+                let nx = (det.x1 / src_w).clamp(0.0, 1.0);
+                let ny = (det.y1 / src_h).clamp(0.0, 1.0);
+                let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
+                let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
+                let area = (nw * nh) as f64;
+                FaceSample::new(yaw, pitch, area)
+            };
 
             let nx = (det.x1 / src_w).clamp(0.0, 1.0);
             let ny = (det.y1 / src_h).clamp(0.0, 1.0);
             let nw = ((det.x2 - det.x1) / src_w).clamp(0.0, 1.0 - nx);
             let nh = ((det.y2 - det.y1) / src_h).clamp(0.0, 1.0 - ny);
-            let area = (nw * nh) as f64;
 
             let mut kps_norm = [[0.0f32; 2]; 5];
             for (i, slot) in kps_norm.iter_mut().enumerate() {
@@ -245,10 +290,8 @@ impl FaceDetector {
                 slot[1] = (det.kps[i][1] / src_h).clamp(0.0, 1.0);
             }
 
-            // The 3D PnP solver already decouples roll from yaw and pitch, so `roll` is left at
-            // `0.0` to avoid `ShieldEngine`'s Vision-specific roll-to-yaw compensation adding phantom yaw.
             detected.push(DetectedFace {
-                sample: FaceSample::new(yaw, pitch, area),
+                sample,
                 box_norm: [nx, ny, nw, nh],
                 kps_norm,
             });
@@ -256,6 +299,12 @@ impl FaceDetector {
 
         Ok(detected)
     }
+}
+
+/// Maps `whenet_1x3x224x224_prepost.onnx` raw `[yaw, roll, pitch]` degrees into SideEyeCore's
+/// convention (`+yaw` = viewer turning left, `+pitch` = viewer tilting down).
+pub fn map_whenet_pose_to_sideeye(whenet_yaw: f32, whenet_roll: f32, whenet_pitch: f32) -> (f64, f64, f64) {
+    (-whenet_yaw as f64, -whenet_pitch as f64, whenet_roll as f64)
 }
 
 /// Estimates `(yaw_deg, pitch_deg, roll_deg)` from YuNet's 5 facial keypoints using an analytical
@@ -500,6 +549,68 @@ fn fill_yunet_bgr_tensor(
     scale
 }
 
+fn fill_whenet_crop(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    b: &RawDetection,
+    tensor: &mut Array4<f32>,
+) {
+    let bw = (b.x2 - b.x1).max(1.0);
+    let bh = (b.y2 - b.y1).max(1.0);
+    let x_min = (b.x1 - bw * 0.2).max(0.0);
+    let x_max = (b.x2 + bw * 0.2).min(src_w as f32);
+    let y_min = (b.y1 - bh * 0.1).max(0.0);
+    let y_max = (b.y2 + bh * 0.1).min(src_h as f32);
+
+    let crop_w = (x_max - x_min).max(1.0);
+    let crop_h = (y_max - y_min).max(1.0);
+
+    for dy in 0..WHENET_SIZE {
+        let sy = (y_min + (dy as f32 + 0.5) * crop_h / WHENET_SIZE as f32 - 0.5)
+            .clamp(0.0, (src_h - 1) as f32);
+        let sy0 = sy.floor() as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let fy = sy - sy0 as f32;
+
+        for dx in 0..WHENET_SIZE {
+            let sx = (x_min + (dx as f32 + 0.5) * crop_w / WHENET_SIZE as f32 - 0.5)
+                .clamp(0.0, (src_w - 1) as f32);
+            let sx0 = sx.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let fx = sx - sx0 as f32;
+
+            let i00 = (sy0 * src_w + sx0) * 3;
+            let i01 = (sy0 * src_w + sx1) * 3;
+            let i10 = (sy1 * src_w + sx0) * 3;
+            let i11 = (sy1 * src_w + sx1) * 3;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w01 = fx * (1.0 - fy);
+            let w10 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let r = rgb[i00] as f32 * w00
+                + rgb[i01] as f32 * w01
+                + rgb[i10] as f32 * w10
+                + rgb[i11] as f32 * w11;
+            let g = rgb[i00 + 1] as f32 * w00
+                + rgb[i01 + 1] as f32 * w01
+                + rgb[i10 + 1] as f32 * w10
+                + rgb[i11 + 1] as f32 * w11;
+            let bl = rgb[i00 + 2] as f32 * w00
+                + rgb[i01 + 2] as f32 * w01
+                + rgb[i10 + 2] as f32 * w10
+                + rgb[i11 + 2] as f32 * w11;
+
+            // whenet_1x3x224x224_prepost expects RGB in [0, 255].
+            tensor[[0, 0, dy, dx]] = r;
+            tensor[[0, 1, dy, dx]] = g;
+            tensor[[0, 2, dy, dx]] = bl;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_yunet_stride(
     cls: &[f32],
@@ -723,19 +834,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_dynamic_yunet_loads_and_infers_at_active_and_resting_resolutions() {
-        let mut detector = FaceDetector::new().expect("dynamic YuNet should load");
+    fn embedded_models_load_and_whenet_infers_cleanly() {
+        let mut detector = FaceDetector::new().expect("YuNet, WHENet, and MobileFaceNet should load");
         let blank = vec![128u8; 640 * 480 * 3];
 
         let active_faces = detector
             .detect(&blank, 640, 480, false)
-            .expect("320x240 detect failed");
+            .expect("320x320 detect failed");
         assert!(active_faces.is_empty());
 
         let resting_faces = detector
             .detect(&blank, 640, 480, true)
-            .expect("160x120 detect failed");
+            .expect("320x320 resting detect failed");
         assert!(resting_faces.is_empty());
+
+        // Exercise WHENet crop inference directly on a synthetic box.
+        let dummy_box = RawDetection {
+            x1: 220.0,
+            y1: 140.0,
+            x2: 420.0,
+            y2: 340.0,
+            score: 0.99,
+            kps: [[280.0, 200.0], [360.0, 200.0], [320.0, 240.0], [290.0, 290.0], [350.0, 290.0]],
+        };
+        fill_whenet_crop(&blank, 640, 480, &dummy_box, &mut detector.whenet_tensor);
+        let whenet_ref = TensorRef::from_array_view(&detector.whenet_tensor).unwrap();
+        let out = detector.whenet.run(ort::inputs![whenet_ref]).unwrap();
+        let (_, pose) = out[0].try_extract_tensor::<f32>().unwrap();
+        assert!(pose.len() >= 3);
+        let (yaw, pitch, roll) = map_whenet_pose_to_sideeye(pose[0], pose[1], pose[2]);
+        assert!(yaw.is_finite() && pitch.is_finite() && roll.is_finite());
+    }
+
+    #[test]
+    fn whenet_sign_mapping_matches_sideeye_core() {
+        let (yaw, pitch, roll) = map_whenet_pose_to_sideeye(25.0, -5.0, 12.0);
+        assert_eq!(yaw, -25.0);
+        assert_eq!(pitch, -12.0);
+        assert_eq!(roll, -5.0);
     }
 
     #[test]

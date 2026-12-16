@@ -8,12 +8,20 @@ use std::time::{Duration, Instant};
 
 use sideeye_core::{FaceSample, ShieldEngine, ShieldOutput, ShieldReason, SweepDirection};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+    TIMER_ALL_ACCESS,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
@@ -39,8 +47,8 @@ const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
-/// Cap popover UI repaints to ~25 fps while open.
-const POPOVER_FRAME_INTERVAL: Duration = Duration::from_millis(40);
+/// Locked 60 fps cadence (~16.67 ms) while popover or overlay animation is active.
+const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 /// Normal periodic embedding refresh while a face stays present.
 const EMBED_REFRESH_SECS: f64 = 1.5;
 /// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
@@ -49,6 +57,8 @@ const MISMATCH_RECHECK_SECS: f64 = 0.4;
 const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
 const ENROLL_TARGET_SAMPLES: usize = 5;
 const MISMATCH_LOCK_STRIKES: u8 = 3;
+const DUPLICATE_ENROLL_SIMILARITY: f32 = 0.75;
+const ENROLL_NOTICE_SECS: f64 = 4.0;
 
 #[derive(Default)]
 struct WorkerFlags {
@@ -93,6 +103,9 @@ struct CoordWndState {
 }
 
 pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let mutex_name = to_wide("Local\\SideEyeWindowsSingleInstance");
     let _instance_mutex = unsafe {
         let handle = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))
@@ -168,10 +181,14 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut mismatch_streak: u8 = 0;
     let mut last_secondary_unauthorized = false;
     let mut enrollment: Option<EnrollmentCollector> = None;
+    let mut enroll_notice: Option<(String, Instant)> = None;
     let mut suspended = false;
     let mut running = true;
     let mut demo_idx = 0usize;
-    let mut last_popover_render = Instant::now() - POPOVER_FRAME_INTERVAL;
+    let mut last_overlay_tick = Instant::now() - ACTIVE_FRAME_INTERVAL;
+    let mut last_popover_render = Instant::now() - ACTIVE_FRAME_INTERVAL;
+    let mut next_frame_deadline = Instant::now();
+    let frame_timer = HighResFrameTimer::new();
     let mut popover_needs_repaint = popover.is_visible();
 
     let demo_steps: &[(f64, f64, ShieldReason, Option<SweepDirection>)] = &[
@@ -281,7 +298,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         popover.toggle();
                         flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
                         if popover.is_visible() {
+                            camera.set_fast_tracking(true);
                             popover_needs_repaint = true;
+                            next_frame_deadline = Instant::now();
                         }
                     }
                     TrayAction::ToggleEnabled => {
@@ -394,12 +413,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             if enrollment.is_some() {
                                 popover_needs_repaint = true;
                             }
-                            if process_enrollment_sample(
+                            if let Some(notice) = process_enrollment_sample(
                                 &mut enrolled_faces,
                                 &mut enrollment,
                                 emb,
                             ) {
                                 save_enrolled_faces(&enrolled_faces);
+                                if let Some(msg) = notice {
+                                    enroll_notice = Some((msg, Instant::now()));
+                                }
                                 flags.enrolling.store(false, Ordering::Relaxed);
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
@@ -549,32 +571,39 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 }
                                 _ => f64::INFINITY,
                             };
-                            let resting = output.level == 0.0
-                                && !output.calibrating
-                                && current_faces.len() == 1
-                                && deviation <= settings.comfort_zone * 0.5
-                                && mismatch_streak == 0
-                                && enrollment.is_none();
-                            camera.set_fast_tracking(!current_faces.is_empty() && !resting);
+                            let fast = should_fast_track_camera(
+                                popover.is_visible(),
+                                output.level,
+                                output.calibrating,
+                                current_faces.len(),
+                                deviation,
+                                settings.comfort_zone,
+                                mismatch_streak,
+                                enrollment.is_some(),
+                            );
+                            camera.set_fast_tracking(fast);
 
                             if let Some(file) = log_file.as_mut() {
                                 write_log_line(file, time_secs, &output, &current_faces);
                             }
 
                             overlay.set_target(output.level, output.reason, output.sweep_toward);
+                            last_overlay_tick = Instant::now();
                         }
                     }
                 }
             }
 
-            if !overlay.is_clear() {
+            if !overlay.is_clear() && last_overlay_tick.elapsed() >= Duration::from_millis(14) {
+                last_overlay_tick = Instant::now();
                 overlay.tick();
             }
 
             if popover.is_visible() {
                 let has_input = popover.has_pending_input();
-                let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
-                if has_input || (popover_needs_repaint && due) || due {
+                let due = last_popover_render.elapsed() >= ACTIVE_FRAME_INTERVAL;
+                if has_input || popover_needs_repaint || due {
+                    last_popover_render = Instant::now();
                     let enroll_progress = match &enrollment {
                         Some(col) => EnrollmentProgress {
                             active: true,
@@ -588,6 +617,12 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         && !enrolled_faces.is_empty()
                         && mismatch_streak >= MISMATCH_LOCK_STRIKES;
 
+                    if let Some((_, at)) = &enroll_notice {
+                        if at.elapsed().as_secs_f64() >= ENROLL_NOTICE_SECS {
+                            enroll_notice = None;
+                        }
+                    }
+
                     let pa = popover.render(
                         &mut settings,
                         &current_output,
@@ -595,10 +630,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         &auth_tags,
                         &mut enrolled_faces,
                         &enroll_progress,
+                        enroll_notice.as_ref().map(|(s, _)| s.as_str()),
                         &camera_status,
                         auth_locked,
                     );
-                    last_popover_render = Instant::now();
                     popover_needs_repaint = false;
                     flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
 
@@ -631,6 +666,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         }
                     }
                     if pa.start_enrollment {
+                        enroll_notice = None;
                         start_enrollment(&enrolled_faces, &mut enrollment, &flags);
                     }
                     if pa.cancel_enrollment {
@@ -664,6 +700,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                     if pa.clear_all_faces {
                         enrolled_faces.clear();
+                        enroll_notice = None;
                         save_enrolled_faces(&enrolled_faces);
                         perform_emergency_unlock(
                             &mut settings,
@@ -721,14 +758,47 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 current_output.reason,
             ));
 
-            let wait_ms = if !overlay.is_clear() {
-                16
-            } else if popover.is_visible() {
-                33
+            let active_render = !overlay.is_clear() || popover.is_visible();
+            if active_render {
+                let now = Instant::now();
+                if next_frame_deadline <= now {
+                    next_frame_deadline = now + ACTIVE_FRAME_INTERVAL;
+                } else {
+                    while next_frame_deadline + ACTIVE_FRAME_INTERVAL <= now {
+                        next_frame_deadline += ACTIVE_FRAME_INTERVAL;
+                    }
+                }
+                let wait_dur = next_frame_deadline.saturating_duration_since(now);
+                if let Some(ref timer) = frame_timer {
+                    if timer.arm(wait_dur) {
+                        let handles = [timer.handle];
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            Some(&handles),
+                            20,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    } else {
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            wait_dur.as_millis().clamp(1, 16) as u32,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
+                } else {
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        None,
+                        wait_dur.as_millis().clamp(1, 16) as u32,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                }
+                next_frame_deadline += ACTIVE_FRAME_INTERVAL;
             } else {
-                50
-            };
-            let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                next_frame_deadline = Instant::now();
+            }
         }
 
         camera.stop();
@@ -739,6 +809,59 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     Ok(())
 }
 
+struct HighResFrameTimer {
+    handle: HANDLE,
+}
+
+impl HighResFrameTimer {
+    fn new() -> Option<Self> {
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                windows::core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .map(|handle| Self { handle })
+        }
+    }
+
+    fn arm(&self, dur: Duration) -> bool {
+        // Negative 100-nanosecond relative due time; minimum 100 us so kernel wakes promptly.
+        let ticks = -((dur.as_nanos() / 100).max(1_000) as i64);
+        unsafe { SetWaitableTimer(self.handle, &ticks, 0, None, None, false).is_ok() }
+    }
+}
+
+impl Drop for HighResFrameTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_fast_track_camera(
+    popover_visible: bool,
+    output_level: f64,
+    calibrating: bool,
+    face_count: usize,
+    deviation: f64,
+    comfort_zone: f64,
+    mismatch_streak: u8,
+    enrolling: bool,
+) -> bool {
+    popover_visible
+        || output_level > 0.0
+        || calibrating
+        || face_count != 1
+        || deviation > comfort_zone * 0.35
+        || mismatch_streak > 0
+        || enrolling
+}
+
 fn should_revert_empty_auth(
     settings: &Settings,
     enrolled_faces: &[EnrolledFace],
@@ -747,17 +870,18 @@ fn should_revert_empty_auth(
     settings.authorized_faces_only && enrolled_faces.is_empty() && enrollment.is_none()
 }
 
+/// Processes one captured embedding sample for active enrollment.
+/// Returns `Some(notice)` when enrollment completes (either a newly added profile or
+/// `"Already enrolled as <Label>"` when similarity >= `DUPLICATE_ENROLL_SIMILARITY`).
 fn process_enrollment_sample(
     enrolled_faces: &mut Vec<EnrolledFace>,
     enrollment: &mut Option<EnrollmentCollector>,
     emb: Vec<f32>,
-) -> bool {
-    let Some(col) = enrollment.as_mut() else {
-        return false;
-    };
+) -> Option<Option<String>> {
+    let col = enrollment.as_mut()?;
     col.samples.push(emb);
     if col.samples.len() < ENROLL_TARGET_SAMPLES {
-        return false;
+        return None;
     }
     let dim = col.samples[0].len();
     let mut avg = vec![0.0f32; dim];
@@ -771,13 +895,31 @@ fn process_enrollment_sample(
         *v /= n;
     }
     l2_normalize(&mut avg);
-    enrolled_faces.push(EnrolledFace {
-        id: next_face_id(enrolled_faces),
-        label: col.label.clone(),
-        embedding: avg,
-    });
+
+    let duplicate_match = best_face_match(&avg, enrolled_faces)
+        .filter(|(_, score)| *score >= DUPLICATE_ENROLL_SIMILARITY)
+        .map(|(profile, _)| (profile.id, profile.label.clone()));
+
+    let notice = if let Some((existing_id, existing_label)) = duplicate_match {
+        if let Some(existing) = enrolled_faces.iter_mut().find(|f| f.id == existing_id) {
+            if existing.embedding.len() == avg.len() {
+                for (a, &b) in existing.embedding.iter_mut().zip(avg.iter()) {
+                    *a = 0.5 * *a + 0.5 * b;
+                }
+                l2_normalize(&mut existing.embedding);
+            }
+        }
+        Some(format!("Already enrolled as {existing_label}"))
+    } else {
+        enrolled_faces.push(EnrolledFace {
+            id: next_face_id(enrolled_faces),
+            label: col.label.clone(),
+            embedding: avg,
+        });
+        None
+    };
     *enrollment = None;
-    true
+    Some(notice)
 }
 
 fn start_enrollment(
@@ -1180,17 +1322,47 @@ mod tests {
         for _ in 0..(ENROLL_TARGET_SAMPLES - 1) {
             let mut sample = vec![0.0f32; 128];
             sample[0] = 1.0;
-            assert!(!process_enrollment_sample(&mut enrolled_faces, &mut enrollment, sample));
+            assert!(process_enrollment_sample(&mut enrolled_faces, &mut enrollment, sample).is_none());
             assert!(!should_revert_empty_auth(&settings, &enrolled_faces, &enrollment));
         }
 
         let mut last_sample = vec![0.0f32; 128];
         last_sample[0] = 1.0;
-        assert!(process_enrollment_sample(&mut enrolled_faces, &mut enrollment, last_sample));
+        assert_eq!(
+            process_enrollment_sample(&mut enrolled_faces, &mut enrollment, last_sample),
+            Some(None)
+        );
         assert!(enrollment.is_none());
         assert_eq!(enrolled_faces.len(), 1);
         assert_eq!(enrolled_faces[0].label, "Face 1");
         assert!(!should_revert_empty_auth(&settings, &enrolled_faces, &enrollment));
         assert!(settings.authorized_faces_only);
+
+        // Re-enrolling a very similar face (similarity >= 0.75) updates the existing profile cleanly.
+        enrolled_faces[0].label = "Kishor".to_string();
+        start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+        let mut dup_notice = None;
+        for _ in 0..ENROLL_TARGET_SAMPLES {
+            let mut dup = vec![0.0f32; 128];
+            dup[0] = 0.98;
+            dup[1] = 0.2;
+            l2_normalize(&mut dup);
+            dup_notice = process_enrollment_sample(&mut enrolled_faces, &mut enrollment, dup);
+        }
+        assert_eq!(
+            dup_notice,
+            Some(Some("Already enrolled as Kishor".to_string()))
+        );
+        assert_eq!(enrolled_faces.len(), 1, "should not create duplicate face profile");
+    }
+
+    #[test]
+    fn fast_tracking_triggers_on_popover_or_35_percent_deviation() {
+        // Resting (15 fps): popover closed, centered within 35% of 15 deg (5.25 deg).
+        assert!(!should_fast_track_camera(false, 0.0, false, 1, 5.0, 15.0, 0, false));
+        // Over 35% comfort zone -> 30 fps.
+        assert!(should_fast_track_camera(false, 0.0, false, 1, 5.5, 15.0, 0, false));
+        // Popover visible while centered -> 30 fps.
+        assert!(should_fast_track_camera(true, 0.0, false, 1, 1.0, 15.0, 0, false));
     }
 }

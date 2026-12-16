@@ -27,21 +27,24 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --release -p sideeye-win
+      - name: Build release binaries
+        run: |
+          cargo build --release -p sideeye-win
+          cargo build --release -p sideeye-setup
 
-      - name: Stage unsigned binary
+      - name: Stage unsigned binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\sideeye.exe dist\sideeye.exe
+          Copy-Item target\release\sideeye-setup.exe dist\sideeye-setup.exe
 
       - name: Upload unsigned artifact for SignPath
         id: upload_unsigned
         uses: actions/upload-artifact@v4
         with:
           name: sideeye-unsigned
-          path: dist/sideeye.exe
+          path: dist/
 
   sign_and_publish:
     needs: build
@@ -69,8 +72,10 @@ jobs:
       - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
-          Get-FileHash release-assets\sideeye.exe -Algorithm SHA256 | ForEach-Object {
-            "$($_.Hash.ToLowerInvariant())  sideeye.exe"
+          @("sideeye.exe", "sideeye-setup.exe") | ForEach-Object {
+            $name = $_
+            $hash = (Get-FileHash "release-assets\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
           } | Out-File -Encoding ascii release-assets\SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -79,5 +84,6 @@ jobs:
         with:
           files: |
             release-assets/sideeye.exe
+            release-assets/sideeye-setup.exe
             release-assets/SHA256SUMS.txt
           generate_release_notes: true

@@ -280,7 +280,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     if open_popover {
         popover.show();
     }
-    sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+    sync_window_blur_mode(&mut popover, &mut overlay, settings.keep_window_clear);
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
     camera.set_battery_saver(active_power == PowerProfile::BatterySaver);
@@ -351,6 +351,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut next_frame_deadline = Instant::now();
     let frame_timer = HighResFrameTimer::new();
     let mut popover_needs_repaint = popover.is_visible();
+    let mut popover_anim_until = Instant::now();
 
     let demo_steps: &[(f64, f64, ShieldReason, Option<SweepDirection>)] = &[
         (1.0, 0.35, ShieldReason::LookingAway, Some(SweepDirection::new(-1.0, 0.0))),
@@ -382,20 +383,23 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 break;
             }
 
-            if let Some(recording_active) = popover.sync_window_state() {
-                if !recording_active {
-                    hotkeys.reregister(
-                        &settings.hotkey_pause,
-                        &settings.hotkey_recenter,
-                        &settings.hotkey_unlock,
-                    );
-                }
+            let ws = popover.sync_window_state();
+            if ws.aborted_hotkey_recording {
+                hotkeys.reregister(
+                    &settings.hotkey_pause,
+                    &settings.hotkey_recenter,
+                    &settings.hotkey_unlock,
+                );
+            }
+            if ws.closed && should_quit_on_close(settings.keep_in_tray_on_close) {
+                running = false;
+                PostQuitMessage(0);
             }
             let prev_vis = flags.popover_visible.load(Ordering::Relaxed);
             let cur_vis = popover.is_visible();
             if let Some(became_visible) = visibility_transition(prev_vis, cur_vis) {
                 flags.popover_visible.store(became_visible, Ordering::Relaxed);
-                sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                sync_window_blur_mode(&mut popover, &mut overlay, settings.keep_window_clear);
                 if became_visible {
                     camera.set_cadence(CameraCadence::Fast);
                     popover_needs_repaint = true;
@@ -534,7 +538,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         popover.toggle();
                         let vis = popover.is_visible();
                         flags.popover_visible.store(vis, Ordering::Relaxed);
-                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                        sync_window_blur_mode(&mut popover, &mut overlay, settings.keep_window_clear);
                         if vis {
                             camera.set_cadence(CameraCadence::Fast);
                             popover_needs_repaint = true;
@@ -609,7 +613,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 popover.show();
                                 flags.popover_visible.store(true, Ordering::Relaxed);
                                 sync_window_blur_mode(
-                                    &popover,
+                                    &mut popover,
                                     &mut overlay,
                                     settings.keep_window_clear,
                                 );
@@ -989,10 +993,23 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 update_rx = None;
             }
 
+            let ui_interval = if active_power == PowerProfile::BatterySaver {
+                POPOVER_BATTERY_INTERVAL
+            } else {
+                POPOVER_FRAME_INTERVAL
+            };
+            let ui_anim_needed = popover.is_visible()
+                && (Instant::now() < popover_anim_until
+                    || enrollment.is_some()
+                    || matches!(
+                        update_ui.status,
+                        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                    ));
+
             if popover.is_visible() {
                 let has_input = popover.has_pending_input();
-                let due = last_popover_render.elapsed() >= POPOVER_FRAME_INTERVAL;
-                if has_input || popover_needs_repaint || due {
+                let anim_due = ui_anim_needed && last_popover_render.elapsed() >= ui_interval;
+                if has_input || popover_needs_repaint || anim_due {
                     last_popover_render = Instant::now();
                     let enroll_progress = match &enrollment {
                         Some(col) => col.to_progress(),
@@ -1021,6 +1038,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         &update_ui,
                     );
                     popover_needs_repaint = false;
+                    if pa.needs_animation_repaint {
+                        popover_anim_until =
+                            Instant::now() + Duration::from_millis(250);
+                    }
                     let vis_after = popover.is_visible();
                     let was_vis = flags.popover_visible.swap(vis_after, Ordering::Relaxed);
                     if vis_after != was_vis && !pa.settings_changed && !pa.reset_defaults {
@@ -1096,7 +1117,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         settings.save();
                         crate::settings::sync_autostart(settings.start_with_windows);
                         overlay.set_multi_monitor(settings.multi_monitor);
-                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                        sync_window_blur_mode(&mut popover, &mut overlay, settings.keep_window_clear);
                         hotkeys.reregister(
                             &settings.hotkey_pause,
                             &settings.hotkey_recenter,
@@ -1149,7 +1170,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         engine.config.monitor_span = overlay.monitor_span();
                     }
                     if pa.window_clear_changed {
-                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                        sync_window_blur_mode(&mut popover, &mut overlay, settings.keep_window_clear);
                     }
                     if pa.autostart_changed {
                         crate::settings::sync_autostart(settings.start_with_windows);
@@ -1284,14 +1305,16 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 current_output.reason,
             ));
 
-            let ui_interval = if active_power == PowerProfile::BatterySaver {
-                POPOVER_BATTERY_INTERVAL
-            } else {
-                POPOVER_FRAME_INTERVAL
-            };
+            let anim_still_active = popover.is_visible()
+                && (Instant::now() < popover_anim_until
+                    || enrollment.is_some()
+                    || matches!(
+                        update_ui.status,
+                        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                    ));
             let frame_period = if !overlay.is_clear() {
                 Some(OVERLAY_FRAME_INTERVAL)
-            } else if popover.is_visible() {
+            } else if anim_still_active {
                 Some(ui_interval)
             } else {
                 None
@@ -1391,6 +1414,10 @@ impl Drop for HighResFrameTimer {
     }
 }
 
+pub(crate) fn should_quit_on_close(keep_in_tray_on_close: bool) -> bool {
+    !keep_in_tray_on_close
+}
+
 fn visibility_transition(prev_visible: bool, cur_visible: bool) -> Option<bool> {
     if prev_visible != cur_visible {
         Some(cur_visible)
@@ -1400,7 +1427,7 @@ fn visibility_transition(prev_visible: bool, cur_visible: bool) -> Option<bool> 
 }
 
 fn sync_window_blur_mode(
-    popover: &PopoverWindow,
+    popover: &mut PopoverWindow,
     overlay: &mut ShieldOverlayController,
     keep_window_clear: bool,
 ) {
@@ -2368,5 +2395,7 @@ mod tests {
         assert_eq!(resolve_power_profile(true, PowerProfile::BatterySaver), PowerProfile::BatterySaver);
         let cfg = s.engine_config_for_power(PowerProfile::BatterySaver);
         assert_eq!(cfg.smoothing_min_cutoff, 1.8);
+        assert!(!should_quit_on_close(true));
+        assert!(should_quit_on_close(false));
     }
 }

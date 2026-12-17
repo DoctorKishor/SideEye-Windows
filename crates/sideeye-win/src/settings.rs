@@ -159,6 +159,8 @@ pub struct Settings {
     pub keep_window_clear: bool,
     /// Automatically switch to lower CPU/camera cadences when running unplugged on battery.
     pub auto_battery_saver: bool,
+    /// Hide to the system tray instead of exiting when clicking the window's Close (`X`) button.
+    pub keep_in_tray_on_close: bool,
     /// Silently check GitHub Releases for newer versions when SideEye opens.
     pub auto_check_updates: bool,
     /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
@@ -194,6 +196,7 @@ impl Default for Settings {
             start_with_windows: false,
             keep_window_clear: true,
             auto_battery_saver: true,
+            keep_in_tray_on_close: true,
             auto_check_updates: true,
             authorized_faces_only: false,
             face_similarity_threshold: 0.42,
@@ -472,6 +475,7 @@ mod tests {
         assert_eq!(s.blur_strength, 48.0);
         assert!(s.multi_monitor);
         assert!(!s.start_with_windows);
+        assert!(s.keep_in_tray_on_close);
         assert!(!s.authorized_faces_only);
         assert_eq!(s.face_similarity_threshold, 0.42);
         assert_eq!(s.intruder_min_area, 0.018);

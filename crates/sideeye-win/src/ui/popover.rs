@@ -11,23 +11,27 @@ use egui::{
 use egui_directx11::{split_output, Renderer};
 use sideeye_core::{ShieldOutput, ShieldReason};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -43,10 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, SIZE_MINIMIZED, SM_CXICON,
     SM_CXSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::camera::CameraStatus;
@@ -120,6 +125,12 @@ pub struct UpdateUiState {
     pub dismissed_tag: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowSyncResult {
+    pub closed: bool,
+    pub aborted_hotkey_recording: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct PopoverActions {
     pub settings_changed: bool,
@@ -140,6 +151,7 @@ pub struct PopoverActions {
     pub reset_defaults: bool,
     pub recenter: bool,
     pub quit: bool,
+    pub needs_animation_repaint: bool,
 }
 
 #[derive(Clone)]
@@ -173,6 +185,9 @@ pub struct PopoverWindow {
     hwnd: HWND,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    _dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
     egui_ctx: Context,
@@ -189,8 +204,8 @@ pub struct PopoverWindow {
     cached_snapshot: Option<RenderSnapshot>,
     brand_tex: TextureHandle,
     camera_tex: Option<TextureHandle>,
-    mirrored_buf: Vec<u8>,
     battery_saver_active: bool,
+    last_blur_exclusion: Option<bool>,
 }
 
 impl Drop for PopoverWindow {
@@ -214,7 +229,8 @@ impl PopoverWindow {
         let phys_w = (DEFAULT_LOGICAL_WIDTH * dpi_scale).round() as u32;
         let phys_h = (DEFAULT_LOGICAL_HEIGHT * dpi_scale).round() as u32;
 
-        let (device, context, swap_chain, rtv) = create_d3d_for_hwnd(hwnd, phys_w, phys_h)?;
+        let (device, context, dcomp_device, dcomp_target, dcomp_visual, swap_chain, rtv) =
+            create_d3d_for_hwnd(hwnd, phys_w, phys_h)?;
         let renderer =
             Renderer::new(&device).map_err(|e| format!("egui-directx11 Renderer::new: {e}"))?;
         let egui_ctx = Context::default();
@@ -226,10 +242,13 @@ impl PopoverWindow {
             TextureOptions::LINEAR,
         );
 
-        Ok(Self {
+        let pop = Self {
             hwnd,
             device,
             context,
+            _dcomp_device: dcomp_device,
+            _dcomp_target: dcomp_target,
+            _dcomp_visual: dcomp_visual,
             swap_chain,
             rtv: Some(rtv),
             egui_ctx,
@@ -246,9 +265,11 @@ impl PopoverWindow {
             cached_snapshot: None,
             brand_tex,
             camera_tex: None,
-            mirrored_buf: Vec::new(),
             battery_saver_active: false,
-        })
+            last_blur_exclusion: None,
+        };
+        pop.present_clear_dark();
+        Ok(pop)
     }
 
     pub fn set_battery_saver_active(&mut self, active: bool) {
@@ -256,8 +277,8 @@ impl PopoverWindow {
     }
 
     /// Synchronizes Win32 close (`X` -> hide to tray) and resize events.
-    /// Returns `Some(false)` if hotkey recording was aborted because the window closed.
-    pub fn sync_window_state(&mut self) -> Option<bool> {
+    pub fn sync_window_state(&mut self) -> WindowSyncResult {
+        let mut res = WindowSyncResult::default();
         let self_ptr = self as *mut PopoverWindow;
         let (closed, resized) = {
             let mut s = self.shared.borrow_mut();
@@ -268,15 +289,16 @@ impl PopoverWindow {
         };
         if closed {
             self.hide();
+            res.closed = true;
             if self.recording_hotkey.take().is_some() {
-                return Some(false);
+                res.aborted_hotkey_recording = true;
             }
-            return None;
+            return res;
         }
         if let Some((pw, ph)) = resized {
             self.resize_swapchain(pw, ph);
         }
-        None
+        res
     }
 
     pub fn is_visible(&self) -> bool {
@@ -304,12 +326,19 @@ impl PopoverWindow {
             self.position_initial_above_tray();
             self.has_positioned = true;
         }
+        self.sync_client_size();
+        self.visible = true;
+        if self.cached_snapshot.is_some() {
+            self.render_cached_snapshot();
+        } else {
+            self.present_clear_dark();
+        }
 
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = ShowWindow(self.hwnd, if iconic { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(self.hwnd);
         }
-        self.sync_client_size();
 
         let self_ptr = self as *mut PopoverWindow;
         let mut s = self.shared.borrow_mut();
@@ -318,22 +347,26 @@ impl PopoverWindow {
         s.minimized = false;
         s.events.clear();
         s.raw_keys.clear();
-        self.visible = true;
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
 
-    pub fn apply_blur_exclusion(&self, keep_clear: bool) {
+    pub fn apply_blur_exclusion(&mut self, keep_clear: bool) {
+        let target = keep_clear && self.visible;
+        if self.last_blur_exclusion == Some(target) {
+            return;
+        }
+        self.last_blur_exclusion = Some(target);
         unsafe {
-            let affinity = if keep_clear {
+            let affinity = if target {
                 WDA_EXCLUDEFROMCAPTURE
             } else {
                 WDA_NONE
             };
             let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
-            let insert_after = if keep_clear {
+            let insert_after = if target {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
@@ -351,11 +384,11 @@ impl PopoverWindow {
     }
 
     pub fn hide(&mut self) {
-        self.apply_blur_exclusion(false);
+        self.visible = false;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.visible = false;
+        self.apply_blur_exclusion(false);
     }
 
     fn position_initial_above_tray(&mut self) {
@@ -385,7 +418,7 @@ impl PopoverWindow {
                 &mut wr,
                 WS_OVERLAPPEDWINDOW,
                 false,
-                WINDOW_EX_STYLE::default(),
+                WS_EX_NOREDIRECTIONBITMAP,
                 dpi_u32,
             );
         }
@@ -462,22 +495,24 @@ impl PopoverWindow {
     pub fn update_camera_frame(&mut self, rgb: &[u8], width: u32, height: u32) {
         let w = width as usize;
         let h = height as usize;
-        if w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        let expected_rgb = w.saturating_mul(h).saturating_mul(3);
+        if w == 0 || h == 0 || rgb.len() < expected_rgb {
             return;
         }
-        self.mirrored_buf.resize(w * h * 3, 0);
+        let mut pixels = vec![Color32::BLACK; w * h];
         for row in 0..h {
             let src_row = &rgb[row * w * 3..(row + 1) * w * 3];
-            let dst_row = &mut self.mirrored_buf[row * w * 3..(row + 1) * w * 3];
+            let dst_row = &mut pixels[row * w..(row + 1) * w];
             for col in 0..w {
                 let s = (w - 1 - col) * 3;
-                let d = col * 3;
-                dst_row[d] = src_row[s];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s + 2];
+                dst_row[col] = Color32::from_rgb(src_row[s], src_row[s + 1], src_row[s + 2]);
             }
         }
-        let img = ColorImage::from_rgb([w, h], &self.mirrored_buf);
+        let img = ColorImage {
+            size: [w, h],
+            source_size: Vec2::new(w as f32, h as f32),
+            pixels,
+        };
         match &mut self.camera_tex {
             Some(tex) => tex.set(img, TextureOptions::LINEAR),
             None => {
@@ -505,8 +540,9 @@ impl PopoverWindow {
         update_state: &UpdateUiState,
     ) -> PopoverActions {
         let mut actions = PopoverActions::default();
-        if let Some(msg) = self.sync_window_state() {
-            actions.hotkey_recording_active = Some(msg);
+        let ws = self.sync_window_state();
+        if ws.aborted_hotkey_recording {
+            actions.hotkey_recording_active = Some(false);
         }
         if !self.is_visible() {
             return actions;
@@ -629,10 +665,27 @@ impl PopoverWindow {
             actions.hotkey_recording_active = Some(false);
         }
 
+        let repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        actions.needs_animation_repaint = repaint_delay <= std::time::Duration::from_secs(1);
+
         self.shared.borrow_mut().client_cursor = full_output.platform_output.cursor_icon;
         self.present_egui_output(full_output);
 
         actions
+    }
+
+    fn present_clear_dark(&self) {
+        if let Some(rtv) = self.rtv.as_ref() {
+            unsafe {
+                let clear = [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0];
+                self.context.ClearRenderTargetView(rtv, &clear);
+                let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+        }
     }
 
     fn present_egui_output(&mut self, full_output: egui::FullOutput) {
@@ -956,6 +1009,14 @@ fn draw_popover_ui_with_power(
         "Auto energy saver on battery",
         &mut settings.auto_battery_saver,
         Some("Automatically switches to lower camera & UI rates when laptop is unplugged."),
+    ) {
+        actions.settings_changed = true;
+    }
+    if trigger_row(
+        ui,
+        "Keep in tray on close",
+        &mut settings.keep_in_tray_on_close,
+        Some("On: closing (X) hides SideEye to the tray. Off: closing exits the app completely."),
     ) {
         actions.settings_changed = true;
     }
@@ -2165,6 +2226,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         let hicon_sm = load_exe_icon(hinst, small_sz);
 
         let class_name = to_wide("SideEyePopoverWindow");
+        let dark_brush = CreateSolidBrush(COLORREF(0x001E_1C1C));
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popover_wndproc),
@@ -2172,6 +2234,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
             hIcon: hicon_big,
             hIconSm: hicon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: dark_brush,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -2185,7 +2248,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         let raw_state = Box::into_raw(state);
 
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            WS_EX_NOREDIRECTIONBITMAP,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW,
@@ -2227,6 +2290,13 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let disable_transitions: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable_transitions as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
         let corner = DWMWCP_ROUND;
@@ -2349,8 +2419,13 @@ unsafe extern "system" fn popover_wndproc(
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_NOTOPMOST),
@@ -2360,7 +2435,7 @@ unsafe extern "system" fn popover_wndproc(
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
             state.shared.borrow_mut().closed_requested = true;
             LRESULT(0)
         }
@@ -2516,11 +2591,23 @@ fn vk_to_egui_key(vk: u32) -> Option<Key> {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn create_d3d_for_hwnd(
     hwnd: HWND,
     width: u32,
     height: u32,
-) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGISwapChain1, ID3D11RenderTargetView), String> {
+) -> Result<
+    (
+        ID3D11Device,
+        ID3D11DeviceContext,
+        IDCompositionDevice,
+        IDCompositionTarget,
+        IDCompositionVisual,
+        IDXGISwapChain1,
+        ID3D11RenderTargetView,
+    ),
+    String,
+> {
     unsafe {
         let mut device = None;
         let mut context = None;
@@ -2573,13 +2660,31 @@ fn create_d3d_for_hwnd(
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
         let swap_chain = factory
-            .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-            .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+            .CreateSwapChainForComposition(&device, &desc, None)
+            .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
+
+        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)
+            .map_err(|e| format!("DCompositionCreateDevice popover: {e}"))?;
+        let dcomp_target = dcomp_device
+            .CreateTargetForHwnd(hwnd, true)
+            .map_err(|e| format!("CreateTargetForHwnd popover: {e}"))?;
+        let dcomp_visual = dcomp_device
+            .CreateVisual()
+            .map_err(|e| format!("CreateVisual popover: {e}"))?;
+        dcomp_visual
+            .SetContent(&swap_chain)
+            .map_err(|e| format!("SetContent popover: {e}"))?;
+        dcomp_target
+            .SetRoot(&dcomp_visual)
+            .map_err(|e| format!("SetRoot popover: {e}"))?;
+        dcomp_device
+            .Commit()
+            .map_err(|e| format!("DComp Commit popover: {e}"))?;
 
         let backbuffer: ID3D11Texture2D = swap_chain
             .GetBuffer(0)
@@ -2589,7 +2694,15 @@ fn create_d3d_for_hwnd(
             .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
             .map_err(|e| format!("popover RTV: {e}"))?;
 
-        Ok((device, context, swap_chain, rtv.unwrap()))
+        Ok((
+            device,
+            context,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            swap_chain,
+            rtv.unwrap(),
+        ))
     }
 }
 
@@ -2842,7 +2955,9 @@ mod tests {
 
         // Simulate WM_CLOSE (X button) hiding window into tray without quitting.
         pop.shared.borrow_mut().closed_requested = true;
-        assert!(pop.sync_window_state().is_none());
+        let sync_res = pop.sync_window_state();
+        assert!(sync_res.closed);
+        assert!(!sync_res.aborted_hotkey_recording);
         assert!(!pop.is_visible(), "WM_CLOSE must hide window to tray");
         pop.show();
         assert!(pop.is_visible());
@@ -3338,5 +3453,51 @@ mod tests {
             );
         }
         assert!(!settings.auto_battery_saver);
+
+        let tray_pos = full
+            .shapes
+            .iter()
+            .find_map(|cs| find_text(&cs.shape, "Keep in tray on close"))
+            .expect("Keep in tray on close toggle missing");
+        let click_tray = Pos2::new(330.0, tray_pos.y + 8.0);
+        for pressed in [true, false] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(click_tray),
+                        Event::PointerButton {
+                            pos: click_tray,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = draw_popover_ui_with_power(
+                            ui,
+                            &mut settings,
+                            &output,
+                            &[],
+                            &[],
+                            &mut enrolled,
+                            &enroll,
+                            None,
+                            &CameraStatus::Active,
+                            false,
+                            None,
+                            None,
+                            &mut None,
+                            &update_ui,
+                            true,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(!settings.keep_in_tray_on_close);
     }
 }

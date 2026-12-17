@@ -1095,11 +1095,11 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sideeye-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "sideeye-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "egui-directx11",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "sideeye-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "egui-directx11",

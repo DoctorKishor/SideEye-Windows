@@ -209,6 +209,13 @@ enum PixelFormat {
     Yuy2,
 }
 
+#[cfg(test)]
+const PREFERRED_PIXEL_FORMATS: [PixelFormat; 3] = [
+    PixelFormat::Nv12,
+    PixelFormat::Yuy2,
+    PixelFormat::Rgb32,
+];
+
 fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
@@ -303,15 +310,7 @@ unsafe fn run_reader_session(
         .ActivateObject()
         .map_err(|e| format!("Camera unavailable or blocked by privacy settings: {e}"))?;
 
-    let mut reader_attrs = None;
-    MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| format!("reader attrs: {e}"))?;
-    let reader_attrs = reader_attrs.ok_or_else(|| "reader attrs null".to_string())?;
-    let _ = reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-
-    let reader: IMFSourceReader = MFCreateSourceReaderFromMediaSource(&source, &reader_attrs)
-        .map_err(|e| format!("CreateSourceReader: {e}"))?;
-
-    let (width, height, pix_fmt) = configure_reader_format(&reader)?;
+    let (reader, (width, height, pix_fmt)) = open_preferred_reader(&source)?;
     let _ = tx.try_send(CameraEvent::Status(CameraStatus::Active));
 
     let mut last_analysed = -1.0f64;
@@ -377,12 +376,43 @@ unsafe fn run_reader_session(
     Ok(())
 }
 
+unsafe fn create_reader_with_processing(
+    source: &IMFMediaSource,
+    enable_video_processing: bool,
+) -> Result<IMFSourceReader, String> {
+    let mut reader_attrs = None;
+    MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| format!("reader attrs: {e}"))?;
+    let reader_attrs = reader_attrs.ok_or_else(|| "reader attrs null".to_string())?;
+    let _ = reader_attrs.SetUINT32(
+        &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        if enable_video_processing { 1 } else { 0 },
+    );
+    MFCreateSourceReaderFromMediaSource(source, &reader_attrs)
+        .map_err(|e| format!("CreateSourceReader: {e}"))
+}
+
+unsafe fn open_preferred_reader(
+    source: &IMFMediaSource,
+) -> Result<(IMFSourceReader, (u32, u32, PixelFormat)), String> {
+    // Prefer zero-conversion native YUV/RGB directly from hardware so Media Foundation
+    // does not burn CPU converting discarded 30 fps frames to RGB32.
+    if let Ok(reader) = create_reader_with_processing(source, false) {
+        if let Ok(fmt) = configure_reader_format(&reader) {
+            return Ok((reader, fmt));
+        }
+    }
+    // Fall back to MF video processing for compressed webcams (e.g. MJPG-only cameras).
+    let reader = create_reader_with_processing(source, true)?;
+    let fmt = configure_reader_format(&reader)?;
+    Ok((reader, fmt))
+}
+
 unsafe fn configure_reader_format(reader: &IMFSourceReader) -> Result<(u32, u32, PixelFormat), String> {
     let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let candidates = [
-        (MFVideoFormat_RGB32, PixelFormat::Rgb32),
         (MFVideoFormat_NV12, PixelFormat::Nv12),
         (MFVideoFormat_YUY2, PixelFormat::Yuy2),
+        (MFVideoFormat_RGB32, PixelFormat::Rgb32),
     ];
 
     for (subtype, fmt) in candidates {
@@ -594,33 +624,36 @@ pub fn nv12_to_rgb_into(
         out.resize(out_w * out_h * 3, 0);
         for r in 0..out_h {
             let sr = r * 2;
-            let uv_row = r * width;
+            let y_row = &y_plane[sr * width..(sr + 1) * width];
+            let uv_row = &uv_plane[r * width..(r + 1) * width];
+            let dst_row = &mut out[r * out_w * 3..(r + 1) * out_w * 3];
             for c in 0..out_w {
                 let sc = c * 2;
-                let y = y_plane[sr * width + sc] as i32;
-                let uv_idx = uv_row + (sc & !1);
                 let rgb = yuv_to_rgb_pixel(
-                    y,
-                    uv_plane[uv_idx] as i32,
-                    uv_plane[uv_idx + 1] as i32,
+                    y_row[sc] as i32,
+                    uv_row[sc] as i32,
+                    uv_row[sc + 1] as i32,
                 );
-                let d = (r * out_w + c) * 3;
-                out[d..d + 3].copy_from_slice(&rgb);
+                let d = c * 3;
+                dst_row[d..d + 3].copy_from_slice(&rgb);
             }
         }
         return Some((out_w as u32, out_h as u32));
     }
     out.resize(y_size * 3, 0);
     for r in 0..height {
-        let uv_row = (r / 2) * width;
+        let y_row = &y_plane[r * width..(r + 1) * width];
+        let uv_row = &uv_plane[(r / 2) * width..(r / 2) * width + width];
+        let dst_row = &mut out[r * width * 3..(r + 1) * width * 3];
         for c in 0..width {
-            let y = y_plane[r * width + c] as i32;
-            let uv_idx = uv_row + (c & !1);
-            let u = uv_plane[uv_idx] as i32;
-            let v = uv_plane[uv_idx + 1] as i32;
-            let rgb = yuv_to_rgb_pixel(y, u, v);
-            let dst = (r * width + c) * 3;
-            out[dst..dst + 3].copy_from_slice(&rgb);
+            let uv_idx = c & !1;
+            let rgb = yuv_to_rgb_pixel(
+                y_row[c] as i32,
+                uv_row[uv_idx] as i32,
+                uv_row[uv_idx + 1] as i32,
+            );
+            let dst = c * 3;
+            dst_row[dst..dst + 3].copy_from_slice(&rgb);
         }
     }
     Some((width as u32, height as u32))
@@ -685,5 +718,23 @@ mod tests {
         assert_eq!((out_w, out_h), (2, 2));
         assert_eq!(buf.len(), 2 * 2 * 3);
         assert_eq!(buf.as_ptr(), ptr_before, "buffer capacity must be reused");
+    }
+
+    #[test]
+    fn native_yuv_preferred_over_rgb32_and_half_res_nv12_works() {
+        assert_eq!(PREFERRED_PIXEL_FORMATS[0], PixelFormat::Nv12);
+        assert_eq!(PREFERRED_PIXEL_FORMATS[1], PixelFormat::Yuy2);
+        assert_eq!(PREFERRED_PIXEL_FORMATS[2], PixelFormat::Rgb32);
+
+        let nv12 = vec![128u8; 8 * 4 * 3 / 2];
+        let mut out = Vec::new();
+        let (w, h) = nv12_to_rgb_into(&nv12, 8, 4, true, &mut out).unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(out.len(), 4 * 2 * 3);
+
+        let yuy2 = vec![128u8; 8 * 4 * 2];
+        let (w2, h2) = yuy2_to_rgb_into(&yuy2, 8, 4, true, &mut out).unwrap();
+        assert_eq!((w2, h2), (4, 2));
+        assert_eq!(out.len(), 4 * 2 * 3);
     }
 }

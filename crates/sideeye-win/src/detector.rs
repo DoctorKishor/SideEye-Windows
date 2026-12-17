@@ -216,17 +216,17 @@ impl FaceDetector {
             .map_err(|e| format!("yunet inference failed: {e}"))?;
 
         self.scratch_raw.clear();
-        for stride in [8usize, 16, 32] {
-            let cls_name = format!("cls_{stride}");
-            let obj_name = format!("obj_{stride}");
-            let bbox_name = format!("bbox_{stride}");
-            let kps_name = format!("kps_{stride}");
-
+        const YUNET_STRIDES: [(&str, &str, &str, &str, usize); 3] = [
+            ("cls_8", "obj_8", "bbox_8", "kps_8", 8),
+            ("cls_16", "obj_16", "bbox_16", "kps_16", 16),
+            ("cls_32", "obj_32", "bbox_32", "kps_32", 32),
+        ];
+        for (cls_name, obj_name, bbox_name, kps_name, stride) in YUNET_STRIDES {
             let (Some(cls_val), Some(obj_val), Some(bbox_val), Some(kps_val)) = (
-                outputs.get(cls_name.as_str()),
-                outputs.get(obj_name.as_str()),
-                outputs.get(bbox_name.as_str()),
-                outputs.get(kps_name.as_str()),
+                outputs.get(cls_name),
+                outputs.get(obj_name),
+                outputs.get(bbox_name),
+                outputs.get(kps_name),
             ) else {
                 continue;
             };
@@ -278,13 +278,12 @@ impl FaceDetector {
             })
             .map(|(i, _)| i)
         {
-            let mut filtered = Vec::with_capacity(self.scratch_kept.len());
-            for (i, &det) in self.scratch_kept.iter().enumerate() {
-                if i == pidx || det.score >= SECONDARY_MIN_CONFIDENCE {
-                    filtered.push(det);
-                }
-            }
-            self.scratch_kept = filtered;
+            let mut idx = 0usize;
+            self.scratch_kept.retain(|det| {
+                let keep = idx == pidx || det.score >= SECONDARY_MIN_CONFIDENCE;
+                idx += 1;
+                keep
+            });
         }
 
         let primary_idx = self
@@ -315,18 +314,15 @@ impl FaceDetector {
 
             let sample = if Some(idx) == primary_idx {
                 let (horiz_ratio, vert_ratio) = nose_offset_ratios(&det.kps);
-                let horiz_thresh = if battery_saver {
-                    0.22
-                } else {
-                    PRIMARY_NOSE_OFFSET_SKIP_RATIO
-                };
-                let need_whenet = force_primary_pose
-                    || (look_away_enabled
-                        && (away_active
-                            || popover_open
-                            || has_close_secondary
-                            || horiz_ratio.abs() >= horiz_thresh
-                            || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO));
+                let need_whenet = should_run_primary_whenet(
+                    force_primary_pose,
+                    look_away_enabled,
+                    away_active,
+                    has_close_secondary,
+                    battery_saver,
+                    horiz_ratio,
+                    vert_ratio,
+                );
                 if need_whenet {
                     let (yaw, pitch, roll) = run_whenet_pose(
                         &mut self.whenet,
@@ -336,6 +332,10 @@ impl FaceDetector {
                         height as usize,
                         &det,
                     )?;
+                    FaceSample::new(yaw, pitch, area).with_roll(roll)
+                } else if popover_open {
+                    let (yaw, pitch, roll) =
+                        estimate_pose_from_5kps(&det.kps, width as f64, height as f64);
                     FaceSample::new(yaw, pitch, area).with_roll(roll)
                 } else {
                     FaceSample::new(0.0, 0.0, area)
@@ -401,6 +401,28 @@ impl FaceDetector {
             false,
         )
     }
+}
+
+pub fn should_run_primary_whenet(
+    force_primary_pose: bool,
+    look_away_enabled: bool,
+    away_active: bool,
+    has_close_secondary: bool,
+    battery_saver: bool,
+    horiz_ratio: f32,
+    vert_ratio: f32,
+) -> bool {
+    let horiz_thresh = if battery_saver {
+        0.22
+    } else {
+        PRIMARY_NOSE_OFFSET_SKIP_RATIO
+    };
+    force_primary_pose
+        || (look_away_enabled
+            && (away_active
+                || has_close_secondary
+                || horiz_ratio.abs() >= horiz_thresh
+                || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO))
 }
 
 /// Computes horizontal `(nose_x - eye_mid_x) / eye_distance` and vertical `((nose_y - eye_mid_y) / face_h) - 0.50`
@@ -656,44 +678,69 @@ fn fill_yunet_bgr_tensor(
         tensor.fill(0.0);
     }
 
+    let plane_len = dst_w * dst_h;
+    let Some(data) = tensor.as_slice_mut() else {
+        return scale;
+    };
+    let (plane_b, rest) = data.split_at_mut(plane_len);
+    let (plane_g, plane_r) = rest.split_at_mut(plane_len);
+
+    // Exact 1:1 fast path when source matches scaled size (e.g. 320x240 half-res frame).
+    if scaled_w == src_w && scaled_h == src_h {
+        for dy in 0..scaled_h {
+            let src_row = &rgb[dy * src_w * 3..(dy + 1) * src_w * 3];
+            let dst_off = dy * dst_w;
+            for dx in 0..scaled_w {
+                let s = dx * 3;
+                let d = dst_off + dx;
+                plane_b[d] = src_row[s + 2] as f32;
+                plane_g[d] = src_row[s + 1] as f32;
+                plane_r[d] = src_row[s] as f32;
+            }
+        }
+        return scale;
+    }
+
+    let mut x_map = [(0usize, 0usize, 1.0f32, 0.0f32); 640];
+    let x_slice = &mut x_map[..scaled_w.min(640)];
+    for (dx, slot) in x_slice.iter_mut().enumerate() {
+        let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
+        let sx0 = sx.floor() as usize;
+        let sx1 = (sx0 + 1).min(src_w - 1);
+        let fx = sx - sx0 as f32;
+        *slot = (sx0 * 3, sx1 * 3, 1.0 - fx, fx);
+    }
+
     for dy in 0..scaled_h {
         let sy = ((dy as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_h - 1) as f32);
         let sy0 = sy.floor() as usize;
         let sy1 = (sy0 + 1).min(src_h - 1);
         let fy = sy - sy0 as f32;
+        let wy0 = 1.0 - fy;
+        let wy1 = fy;
+        let row0 = &rgb[sy0 * src_w * 3..(sy0 + 1) * src_w * 3];
+        let row1 = &rgb[sy1 * src_w * 3..(sy1 + 1) * src_w * 3];
+        let dst_off = dy * dst_w;
 
-        for dx in 0..scaled_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let sx0 = sx.floor() as usize;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let fx = sx - sx0 as f32;
+        for (dx, &(o0, o1, wx0, wx1)) in x_slice.iter().enumerate() {
+            let w00 = wx0 * wy0;
+            let w01 = wx1 * wy0;
+            let w10 = wx0 * wy1;
+            let w11 = wx1 * wy1;
 
-            let i00 = (sy0 * src_w + sx0) * 3;
-            let i01 = (sy0 * src_w + sx1) * 3;
-            let i10 = (sy1 * src_w + sx0) * 3;
-            let i11 = (sy1 * src_w + sx1) * 3;
-
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w01 = fx * (1.0 - fy);
-            let w10 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
-
-            let r = rgb[i00] as f32 * w00
-                + rgb[i01] as f32 * w01
-                + rgb[i10] as f32 * w10
-                + rgb[i11] as f32 * w11;
-            let g = rgb[i00 + 1] as f32 * w00
-                + rgb[i01 + 1] as f32 * w01
-                + rgb[i10 + 1] as f32 * w10
-                + rgb[i11 + 1] as f32 * w11;
-            let b = rgb[i00 + 2] as f32 * w00
-                + rgb[i01 + 2] as f32 * w01
-                + rgb[i10 + 2] as f32 * w10
-                + rgb[i11 + 2] as f32 * w11;
-
-            tensor[[0, 0, dy, dx]] = b;
-            tensor[[0, 1, dy, dx]] = g;
-            tensor[[0, 2, dy, dx]] = r;
+            let d = dst_off + dx;
+            plane_r[d] = row0[o0] as f32 * w00
+                + row0[o1] as f32 * w01
+                + row1[o0] as f32 * w10
+                + row1[o1] as f32 * w11;
+            plane_g[d] = row0[o0 + 1] as f32 * w00
+                + row0[o1 + 1] as f32 * w01
+                + row1[o0 + 1] as f32 * w10
+                + row1[o1 + 1] as f32 * w11;
+            plane_b[d] = row0[o0 + 2] as f32 * w00
+                + row0[o1 + 2] as f32 * w01
+                + row1[o0 + 2] as f32 * w10
+                + row1[o1 + 2] as f32 * w11;
         }
     }
     scale
@@ -716,47 +763,55 @@ fn fill_whenet_crop(
     let crop_w = (x_max - x_min).max(1.0);
     let crop_h = (y_max - y_min).max(1.0);
 
+    let plane_len = WHENET_SIZE * WHENET_SIZE;
+    let Some(data) = tensor.as_slice_mut() else {
+        return;
+    };
+    let (plane_r, rest) = data.split_at_mut(plane_len);
+    let (plane_g, plane_b) = rest.split_at_mut(plane_len);
+
+    let mut x_map = [(0usize, 0usize, 1.0f32, 0.0f32); WHENET_SIZE];
+    for (dx, slot) in x_map.iter_mut().enumerate() {
+        let sx = (x_min + (dx as f32 + 0.5) * crop_w / WHENET_SIZE as f32 - 0.5)
+            .clamp(0.0, (src_w - 1) as f32);
+        let sx0 = sx.floor() as usize;
+        let sx1 = (sx0 + 1).min(src_w - 1);
+        let fx = sx - sx0 as f32;
+        *slot = (sx0 * 3, sx1 * 3, 1.0 - fx, fx);
+    }
+
     for dy in 0..WHENET_SIZE {
         let sy = (y_min + (dy as f32 + 0.5) * crop_h / WHENET_SIZE as f32 - 0.5)
             .clamp(0.0, (src_h - 1) as f32);
         let sy0 = sy.floor() as usize;
         let sy1 = (sy0 + 1).min(src_h - 1);
         let fy = sy - sy0 as f32;
+        let wy0 = 1.0 - fy;
+        let wy1 = fy;
+        let row0 = &rgb[sy0 * src_w * 3..(sy0 + 1) * src_w * 3];
+        let row1 = &rgb[sy1 * src_w * 3..(sy1 + 1) * src_w * 3];
+        let dst_off = dy * WHENET_SIZE;
 
-        for dx in 0..WHENET_SIZE {
-            let sx = (x_min + (dx as f32 + 0.5) * crop_w / WHENET_SIZE as f32 - 0.5)
-                .clamp(0.0, (src_w - 1) as f32);
-            let sx0 = sx.floor() as usize;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let fx = sx - sx0 as f32;
+        for (dx, &(o0, o1, wx0, wx1)) in x_map.iter().enumerate() {
+            let w00 = wx0 * wy0;
+            let w01 = wx1 * wy0;
+            let w10 = wx0 * wy1;
+            let w11 = wx1 * wy1;
 
-            let i00 = (sy0 * src_w + sx0) * 3;
-            let i01 = (sy0 * src_w + sx1) * 3;
-            let i10 = (sy1 * src_w + sx0) * 3;
-            let i11 = (sy1 * src_w + sx1) * 3;
-
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w01 = fx * (1.0 - fy);
-            let w10 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
-
-            let r = rgb[i00] as f32 * w00
-                + rgb[i01] as f32 * w01
-                + rgb[i10] as f32 * w10
-                + rgb[i11] as f32 * w11;
-            let g = rgb[i00 + 1] as f32 * w00
-                + rgb[i01 + 1] as f32 * w01
-                + rgb[i10 + 1] as f32 * w10
-                + rgb[i11 + 1] as f32 * w11;
-            let bl = rgb[i00 + 2] as f32 * w00
-                + rgb[i01 + 2] as f32 * w01
-                + rgb[i10 + 2] as f32 * w10
-                + rgb[i11 + 2] as f32 * w11;
-
+            let d = dst_off + dx;
             // whenet_1x3x224x224_prepost expects RGB in [0, 255].
-            tensor[[0, 0, dy, dx]] = r;
-            tensor[[0, 1, dy, dx]] = g;
-            tensor[[0, 2, dy, dx]] = bl;
+            plane_r[d] = row0[o0] as f32 * w00
+                + row0[o1] as f32 * w01
+                + row1[o0] as f32 * w10
+                + row1[o1] as f32 * w11;
+            plane_g[d] = row0[o0 + 1] as f32 * w00
+                + row0[o1 + 1] as f32 * w01
+                + row1[o0 + 1] as f32 * w10
+                + row1[o1 + 1] as f32 * w11;
+            plane_b[d] = row0[o0 + 2] as f32 * w00
+                + row0[o1 + 2] as f32 * w01
+                + row1[o0 + 2] as f32 * w10
+                + row1[o1 + 2] as f32 * w11;
         }
     }
 }
@@ -1431,5 +1486,29 @@ mod tests {
         assert!(det.has_embedder_loaded());
         det.unload_embedder();
         assert!(!det.has_embedder_loaded());
+    }
+
+    #[test]
+    fn fast_yunet_tensor_fill_and_centered_whenet_gate_behave_accurately() {
+        assert!(!should_run_primary_whenet(false, true, false, false, false, 0.05, 0.05));
+        assert!(should_run_primary_whenet(false, true, false, false, false, 0.20, 0.05));
+        assert!(should_run_primary_whenet(true, false, false, false, false, 0.0, 0.0));
+
+        let mut rgb = vec![0u8; 320 * 240 * 3];
+        for y in 0..240usize {
+            for x in 0..320usize {
+                let i = (y * 320 + x) * 3;
+                rgb[i] = (x % 256) as u8;
+                rgb[i + 1] = (y % 256) as u8;
+                rgb[i + 2] = ((x + y) % 256) as u8;
+            }
+        }
+        let mut t = Array4::<f32>::zeros((1, 3, 320, 320));
+        let scale = fill_yunet_bgr_tensor(&rgb, 320, 240, 320, 320, &mut t);
+        assert!((scale - 1.0).abs() < 1e-6);
+        assert_eq!(t[[0, 0, 10, 20]], ((20 + 10) % 256) as f32);
+        assert_eq!(t[[0, 1, 10, 20]], 10.0);
+        assert_eq!(t[[0, 2, 10, 20]], 20.0);
+        assert_eq!(t[[0, 0, 300, 100]], 0.0);
     }
 }

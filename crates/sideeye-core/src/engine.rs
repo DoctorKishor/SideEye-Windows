@@ -207,7 +207,13 @@ impl ShieldEngine {
         } else {
             self.config.comfort_zone
         };
-        let span = (self.config.full_angle - threshold).max(0.1);
+        let base_span = (self.config.full_angle - threshold).max(0.1);
+        let span = base_span
+            * self.config.monitor_span.scale_for_direction(
+                yaw_offset,
+                pitch_offset,
+                self.config.pitch_weight,
+            );
         self.away_level = ((deviation - threshold) / span).clamp(0.0, 1.0);
         self.away_active = self.away_level > 0.0;
 

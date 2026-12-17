@@ -40,6 +40,77 @@ impl HeadPose {
     }
 }
 
+/// Axis-aligned rectangle in Win32 virtual screen pixel coordinates (`+x` right, `+y` down).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesktopRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl DesktopRect {
+    pub fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn width(&self) -> f64 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(&self) -> f64 {
+        (self.bottom - self.top).max(0.0)
+    }
+}
+
+/// Relative display extent around the primary monitor in multiples of primary screen width/height.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MonitorSpan {
+    pub extra_left: f64,
+    pub extra_right: f64,
+    pub extra_above: f64,
+    pub extra_below: f64,
+}
+
+impl MonitorSpan {
+    pub fn from_desktop(union: DesktopRect, primary: DesktopRect) -> Self {
+        let pw = primary.width().max(1.0);
+        let ph = primary.height().max(1.0);
+        Self {
+            extra_left: ((primary.left - union.left) / pw).max(0.0),
+            extra_right: ((union.right - primary.right) / pw).max(0.0),
+            extra_above: ((primary.top - union.top) / ph).max(0.0),
+            extra_below: ((union.bottom - primary.bottom) / ph).max(0.0),
+        }
+    }
+
+    pub fn scale_for_direction(&self, yaw_offset: f64, pitch_offset: f64, pitch_weight: f64) -> f64 {
+        let yaw_extra = if yaw_offset >= 0.0 {
+            self.extra_left
+        } else {
+            self.extra_right
+        };
+        let pitch_extra = if pitch_offset <= 0.0 {
+            self.extra_above
+        } else {
+            self.extra_below
+        };
+        let w_y = yaw_offset.abs();
+        let w_p = (pitch_offset * pitch_weight).abs();
+        let dir_extra = if w_y + w_p > 1e-6 {
+            (w_y * yaw_extra + w_p * pitch_extra) / (w_y + w_p)
+        } else {
+            0.0
+        };
+        1.0 + 0.70 * dir_extra
+    }
+}
+
 /// Tunable parameters for `ShieldEngine`, matching `SideEyeCore.ShieldConfig`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShieldConfig {
@@ -84,6 +155,8 @@ pub struct ShieldConfig {
     pub calibration_max_yaw: f64,
     /// Time constant (seconds) for slow posture drift tracking while clear. `0.0` disables.
     pub drift_tau: f64,
+    /// Relative multi-monitor spans around the primary monitor.
+    pub monitor_span: MonitorSpan,
 }
 
 impl Default for ShieldConfig {
@@ -112,6 +185,7 @@ impl Default for ShieldConfig {
             calibration_max_pitch_range: 10.0,
             calibration_max_yaw: 20.0,
             drift_tau: 60.0,
+            monitor_span: MonitorSpan::default(),
         }
     }
 }

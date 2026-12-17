@@ -93,3 +93,52 @@ fn front_mask_geometry_matches_reference_bounds() {
     assert!((g.start_y - 72.0).abs() < 1e-6);
     assert!((g.end_y - 72.0).abs() < 1e-6);
 }
+
+#[test]
+fn triple_horizontal_monitor_right_turn_blurs_left_edge_while_right_monitor_stays_clear() {
+    let mut s = ShieldState::new();
+    // Turning right -> readable side is right (+1, 0), blur enters from leftmost edge of Left monitor.
+    s.set_target(0.0, ShieldReason::LookingAway, None);
+    s.set_target(0.35, ShieldReason::LookingAway, Some(SweepDirection::new(1.0, 0.0)));
+    for _ in 0..30 {
+        s.tick(1.0 / 60.0);
+    }
+
+    let left_mon = sideeye_core::DesktopRect::new(-1920.0, 0.0, 0.0, 1080.0);
+    let main_mon = sideeye_core::DesktopRect::new(0.0, 0.0, 1920.0, 1080.0);
+    let right_mon = sideeye_core::DesktopRect::new(1920.0, 0.0, 3840.0, 1080.0);
+    let union = sideeye_core::DesktopRect::new(-1920.0, 0.0, 3840.0, 1080.0);
+
+    let g_left = s.front_mask_geometry_for_monitor(union, left_mon, main_mon.width(), main_mon.height());
+    let (_, left_max, _) = s.monitor_mask_range(g_left, left_mon.width(), left_mon.height());
+
+    let g_right = s.front_mask_geometry_for_monitor(union, right_mon, main_mon.width(), main_mon.height());
+    let (_, right_max, _) = s.monitor_mask_range(g_right, right_mon.width(), right_mon.height());
+
+    assert!(left_max > 0.5, "expected Left monitor leftmost edge to blur first, got {left_max}");
+    assert!(right_max < 0.004, "expected Right monitor being viewed to remain clear, got {right_max}");
+}
+
+#[test]
+fn vertical_above_monitor_upward_look_blurs_below_edge_only() {
+    let mut s = ShieldState::new();
+    // Looking up -> readable side is top (0, +1), blur enters from bottom of Main monitor.
+    s.set_target(0.0, ShieldReason::LookingAway, None);
+    s.set_target(0.30, ShieldReason::LookingAway, Some(SweepDirection::new(0.0, 1.0)));
+    for _ in 0..30 {
+        s.tick(1.0 / 60.0);
+    }
+
+    let above_mon = sideeye_core::DesktopRect::new(0.0, -1080.0, 1920.0, 0.0);
+    let main_mon = sideeye_core::DesktopRect::new(0.0, 0.0, 1920.0, 1080.0);
+    let union = sideeye_core::DesktopRect::new(0.0, -1080.0, 1920.0, 1080.0);
+
+    let g_main = s.front_mask_geometry_for_monitor(union, main_mon, main_mon.width(), main_mon.height());
+    let (_, main_max, _) = s.monitor_mask_range(g_main, main_mon.width(), main_mon.height());
+
+    let g_above = s.front_mask_geometry_for_monitor(union, above_mon, main_mon.width(), main_mon.height());
+    let (_, above_max, _) = s.monitor_mask_range(g_above, above_mon.width(), above_mon.height());
+
+    assert!(main_max > 0.5, "expected bottom edge of Main monitor to blur first, got {main_max}");
+    assert!(above_max < 0.004, "expected Above monitor being viewed to remain clear, got {above_max}");
+}

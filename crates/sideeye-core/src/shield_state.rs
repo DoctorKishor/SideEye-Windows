@@ -1,4 +1,4 @@
-use crate::types::{ShieldReason, SweepDirection};
+use crate::types::{DesktopRect, ShieldReason, SweepDirection};
 
 /// Gradient endpoints in pixel space for the directional blur front mask.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,6 +160,71 @@ impl ShieldState {
             end_x: width / 2.0 + away_x * end,
             end_y: height / 2.0 + away_y * end,
         }
+    }
+
+    /// Projects the directional blur front across the entire Win32 virtual desktop (`union`),
+    /// returning local `+y up` pixel gradient endpoints for a single `monitor` surface.
+    pub fn front_mask_geometry_for_monitor(
+        &self,
+        union: DesktopRect,
+        monitor: DesktopRect,
+        primary_w: f64,
+        primary_h: f64,
+    ) -> FrontMaskGeometry {
+        let desktop_w = union.width().max(1.0);
+        let desktop_h = union.height().max(1.0);
+        let away_x = -self.toward.dx;
+        let away_y = -self.toward.dy;
+        let extent = away_x.abs() * (desktop_w / 2.0) + away_y.abs() * (desktop_h / 2.0);
+        let primary_extent =
+            away_x.abs() * (primary_w.max(1.0) / 2.0) + away_y.abs() * (primary_h.max(1.0) / 2.0);
+        let band = Self::FRONT_WIDTH * 2.0 * primary_extent;
+        let start = extent - self.coverage * (2.0 * extent + band);
+        let end = start + band;
+
+        let gx_start = desktop_w / 2.0 + away_x * start;
+        let gy_start = desktop_h / 2.0 + away_y * start;
+        let gx_end = desktop_w / 2.0 + away_x * end;
+        let gy_end = desktop_h / 2.0 + away_y * end;
+
+        let off_x = monitor.left - union.left;
+        let off_y_up = union.bottom - monitor.bottom;
+        FrontMaskGeometry {
+            start_x: gx_start - off_x,
+            start_y: gy_start - off_y_up,
+            end_x: gx_end - off_x,
+            end_y: gy_end - off_y_up,
+        }
+    }
+
+    /// Returns `(min_mask, max_mask, center_mask)` in `[0.0, 1.0]` over a monitor surface.
+    pub fn monitor_mask_range(
+        &self,
+        geom: FrontMaskGeometry,
+        mon_w: f64,
+        mon_h: f64,
+    ) -> (f64, f64, f64) {
+        if !self.sweeping {
+            return (self.strength, self.strength, self.strength);
+        }
+        let seg_x = geom.end_x - geom.start_x;
+        let seg_y = geom.end_y - geom.start_y;
+        let denom = (seg_x * seg_x + seg_y * seg_y).max(1e-4);
+        let eval = |px: f64, py: f64| -> f64 {
+            let t = ((px - geom.start_x) * seg_x + (py - geom.start_y) * seg_y) / denom;
+            smootherstep(t) * self.strength
+        };
+
+        let corners = [
+            eval(0.0, 0.0),
+            eval(mon_w, 0.0),
+            eval(0.0, mon_h),
+            eval(mon_w, mon_h),
+        ];
+        let min_m = corners.into_iter().fold(f64::INFINITY, f64::min);
+        let max_m = corners.into_iter().fold(0.0, f64::max);
+        let center_m = eval(mon_w * 0.5, mon_h * 0.5);
+        (min_m, max_m, center_m)
     }
 
     fn eased(value: f64, target: f64, dt: f64) -> f64 {

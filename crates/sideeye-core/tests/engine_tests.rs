@@ -592,3 +592,31 @@ fn disabled_look_away_skips_calibration_and_returns_not_calibrating() {
     assert_eq!(out.level, 0.0);
     assert_eq!(out.reason, ShieldReason::None);
 }
+
+#[test]
+fn multi_monitor_span_scales_fade_toward_connected_displays() {
+    let mut cfg = ShieldConfig::default();
+    cfg.comfort_zone = 15.0;
+    cfg.full_angle = 50.0;
+    // [Left -1920..0] [Main 0..1920] [Right 1920..3840]
+    let union = sideeye_core::DesktopRect::new(-1920.0, 0.0, 3840.0, 1080.0);
+    let primary = sideeye_core::DesktopRect::new(0.0, 0.0, 1920.0, 1080.0);
+    cfg.monitor_span = sideeye_core::MonitorSpan::from_desktop(union, primary);
+    assert_eq!(cfg.monitor_span.extra_left, 1.0);
+    assert_eq!(cfg.monitor_span.extra_right, 1.0);
+
+    let mut single_cfg = ShieldConfig::default();
+    single_cfg.comfort_zone = 15.0;
+    single_cfg.full_angle = 50.0;
+
+    let mut multi_e = ShieldEngine::new(cfg, Some(HeadPose::new(0.0, 0.0)));
+    let mut single_e = ShieldEngine::new(single_cfg, Some(HeadPose::new(0.0, 0.0)));
+
+    let mut t1 = 0.0;
+    let mut t2 = 0.0;
+    // Turning 35 deg right toward Right monitor: blur starts progressively (lower level than single monitor)
+    let multi_out = run(&mut multi_e, &mut t1, &[me(-35.0, 0.0)], 0.5);
+    let single_out = run(&mut single_e, &mut t2, &[me(-35.0, 0.0)], 0.5);
+    assert!(multi_out.level > 0.0 && multi_out.level < single_out.level);
+    assert_eq!(multi_out.reason, ShieldReason::LookingAway);
+}

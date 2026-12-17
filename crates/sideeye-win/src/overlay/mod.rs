@@ -13,10 +13,11 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassW,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use duplicator::MonitorDuplicator;
@@ -54,6 +55,7 @@ pub struct ShieldOverlayController {
     desktop_union: DesktopRect,
     primary_rect: DesktopRect,
     monitor_span: MonitorSpan,
+    excluded_window: Option<HWND>,
     last_tick: Instant,
     class_registered: bool,
 }
@@ -68,8 +70,22 @@ impl ShieldOverlayController {
             desktop_union: DesktopRect::new(0.0, 0.0, 0.0, 0.0),
             primary_rect: DesktopRect::new(0.0, 0.0, 0.0, 0.0),
             monitor_span: MonitorSpan::default(),
+            excluded_window: None,
             last_tick: Instant::now(),
             class_registered: false,
+        }
+    }
+
+    pub fn excluded_window(&self) -> Option<HWND> {
+        self.excluded_window
+    }
+
+    pub fn set_excluded_window(&mut self, hwnd: Option<HWND>) {
+        if self.excluded_window != hwnd {
+            self.excluded_window = hwnd;
+            if !self.is_clear() {
+                self.apply();
+            }
         }
     }
 
@@ -182,6 +198,25 @@ impl ShieldOverlayController {
         let sweeping = self.state.is_sweeping();
         let pw = self.primary_rect.width();
         let ph = self.primary_rect.height();
+        let excluded_visible = self
+            .excluded_window
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let insert_after = resolve_overlay_insert_after(self.excluded_window, excluded_visible);
+        if excluded_visible {
+            if let Some(ex_hwnd) = self.excluded_window {
+                unsafe {
+                    let _ = SetWindowPos(
+                        ex_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
 
         for s in &mut self.surfaces {
             let mon_rect = DesktopRect::new(
@@ -224,7 +259,7 @@ impl ShieldOverlayController {
                     let _ = ShowWindow(s.hwnd, SW_SHOWNA);
                     let _ = SetWindowPos(
                         s.hwnd,
-                        Some(HWND_TOPMOST),
+                        Some(insert_after),
                         0,
                         0,
                         0,
@@ -233,6 +268,18 @@ impl ShieldOverlayController {
                     );
                 }
                 s.visible = true;
+            } else if excluded_visible {
+                unsafe {
+                    let _ = SetWindowPos(
+                        s.hwnd,
+                        Some(insert_after),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
             s.duplicator.acquire_latest();
             let badge_hidden = if sweeping {
@@ -251,6 +298,18 @@ impl ShieldOverlayController {
             );
         }
     }
+}
+
+pub(crate) fn resolve_overlay_insert_after(
+    excluded: Option<HWND>,
+    excluded_visible: bool,
+) -> HWND {
+    if excluded_visible {
+        if let Some(h) = excluded {
+            return h;
+        }
+    }
+    HWND_TOPMOST
 }
 
 pub(crate) fn compute_desktop_layout(rects: &[(RECT, bool)]) -> (DesktopRect, DesktopRect, MonitorSpan) {
@@ -461,5 +520,18 @@ mod tests {
 
         let ctrl = ShieldOverlayController::new(48.0, true);
         assert_eq!(ctrl.monitor_span(), MonitorSpan::default());
+        assert!(ctrl.excluded_window().is_none());
+    }
+
+    #[test]
+    fn overlay_z_order_places_shield_below_excluded_window_only_when_active_and_visible() {
+        let fake_hwnd = HWND(0x1234isize as *mut _);
+        assert_eq!(resolve_overlay_insert_after(None, false), HWND_TOPMOST);
+        assert_eq!(resolve_overlay_insert_after(None, true), HWND_TOPMOST);
+        assert_eq!(
+            resolve_overlay_insert_after(Some(fake_hwnd), false),
+            HWND_TOPMOST
+        );
+        assert_eq!(resolve_overlay_insert_after(Some(fake_hwnd), true), fake_hwnd);
     }
 }

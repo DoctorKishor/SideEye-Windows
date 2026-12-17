@@ -271,6 +271,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     if open_popover {
         popover.show();
     }
+    sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
     let flags = WorkerFlags {
@@ -373,9 +374,33 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     );
                 }
             }
-            flags
-                .popover_visible
-                .store(popover.is_visible(), Ordering::Relaxed);
+            let prev_vis = flags.popover_visible.load(Ordering::Relaxed);
+            let cur_vis = popover.is_visible();
+            if let Some(became_visible) = visibility_transition(prev_vis, cur_vis) {
+                flags.popover_visible.store(became_visible, Ordering::Relaxed);
+                sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                if became_visible {
+                    camera.set_cadence(CameraCadence::Fast);
+                    popover_needs_repaint = true;
+                    next_frame_deadline = Instant::now();
+                }
+                apply_active_state(
+                    &settings,
+                    became_visible,
+                    suspended,
+                    demo,
+                    &mut camera,
+                    &mut overlay,
+                    &mut engine,
+                    &mut current_output,
+                    &mut current_faces,
+                    &mut auth_tags,
+                    &mut mismatch_streak,
+                    &mut last_secondary_unauthorized,
+                    &flags,
+                    &enrolled_faces,
+                );
+            }
 
             if coord_events.display_changed {
                 coord_events.display_changed = false;
@@ -457,6 +482,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         popover.toggle();
                         let vis = popover.is_visible();
                         flags.popover_visible.store(vis, Ordering::Relaxed);
+                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
                         if vis {
                             camera.set_cadence(CameraCadence::Fast);
                             popover_needs_repaint = true;
@@ -523,6 +549,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             if !popover.is_visible() {
                                 popover.show();
                                 flags.popover_visible.store(true, Ordering::Relaxed);
+                                sync_window_blur_mode(
+                                    &popover,
+                                    &mut overlay,
+                                    settings.keep_window_clear,
+                                );
                             }
                         } else {
                             settings.authorized_faces_only = true;
@@ -987,6 +1018,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         settings.save();
                         crate::settings::sync_autostart(settings.start_with_windows);
                         overlay.set_multi_monitor(settings.multi_monitor);
+                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
                         hotkeys.reregister(
                             &settings.hotkey_pause,
                             &settings.hotkey_recenter,
@@ -1031,6 +1063,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         overlay.set_multi_monitor(settings.multi_monitor);
                         engine.config.monitor_span = overlay.monitor_span();
                     }
+                    if pa.window_clear_changed {
+                        sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
+                    }
                     if pa.autostart_changed {
                         crate::settings::sync_autostart(settings.start_with_windows);
                     }
@@ -1059,6 +1094,24 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     if pa.start_enrollment {
                         enroll_notice = None;
                         start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                    }
+                    if pa.finish_enrollment {
+                        if let Some(notice) = finalize_enrollment(&mut enrolled_faces, &mut enrollment) {
+                            save_enrolled_faces(&enrolled_faces);
+                            if let Some(msg) = notice {
+                                enroll_notice = Some((msg, Instant::now()));
+                            }
+                            flags.enrolling.store(false, Ordering::Relaxed);
+                            mismatch_streak = 0;
+                            last_secondary_unauthorized = false;
+                            primary_verified_in_session = true;
+                            flags.mismatch_active.store(false, Ordering::Relaxed);
+                            flags
+                                .auth_enabled
+                                .store(settings.authorized_faces_only, Ordering::Relaxed);
+                            flags.force_embed.store(true, Ordering::Relaxed);
+                            engine.clear_intruder_hold();
+                        }
                     }
                     if pa.cancel_enrollment {
                         enrollment = None;
@@ -1140,25 +1193,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                 }
             } else {
-                let was_vis = flags.popover_visible.swap(false, Ordering::Relaxed);
-                if was_vis {
-                    apply_active_state(
-                        &settings,
-                        false,
-                        suspended,
-                        demo,
-                        &mut camera,
-                        &mut overlay,
-                        &mut engine,
-                        &mut current_output,
-                        &mut current_faces,
-                        &mut auth_tags,
-                        &mut mismatch_streak,
-                        &mut last_secondary_unauthorized,
-                        &flags,
-                        &enrolled_faces,
-                    );
-                }
+                // Hidden state transitions are handled centrally above via `visibility_transition`.
             }
 
             let cam_unavailable = matches!(camera_status, CameraStatus::Unavailable(_));
@@ -1257,6 +1292,24 @@ impl Drop for HighResFrameTimer {
             let _ = CloseHandle(self.handle);
         }
     }
+}
+
+fn visibility_transition(prev_visible: bool, cur_visible: bool) -> Option<bool> {
+    if prev_visible != cur_visible {
+        Some(cur_visible)
+    } else {
+        None
+    }
+}
+
+fn sync_window_blur_mode(
+    popover: &PopoverWindow,
+    overlay: &mut ShieldOverlayController,
+    keep_window_clear: bool,
+) {
+    let active = popover.is_visible() && keep_window_clear;
+    popover.apply_blur_exclusion(active);
+    overlay.set_excluded_window(if active { Some(popover.hwnd()) } else { None });
 }
 
 fn reset_settings_to_defaults(settings: &mut Settings, engine: &mut ShieldEngine) {
@@ -2082,5 +2135,13 @@ mod tests {
             !enrolled_faces[0].extra_embeddings.is_empty(),
             "side-angle centroids should be saved in extra_embeddings"
         );
+    }
+
+    #[test]
+    fn visibility_edge_detects_both_restore_and_minimize() {
+        assert_eq!(visibility_transition(false, true), Some(true));
+        assert_eq!(visibility_transition(true, false), Some(false));
+        assert_eq!(visibility_transition(true, true), None);
+        assert_eq!(visibility_transition(false, false), None);
     }
 }

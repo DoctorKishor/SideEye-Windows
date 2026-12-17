@@ -276,6 +276,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         &settings.hotkey_unlock.label,
     )?;
     let mut popover = PopoverWindow::new(start_instant)?;
+    popover.set_battery_saver_active(active_power == PowerProfile::BatterySaver);
     if open_popover {
         popover.show();
     }
@@ -426,6 +427,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     resolve_power_profile(settings.auto_battery_saver, detect_power_profile());
                 if next_power != active_power {
                     active_power = next_power;
+                    popover.set_battery_saver_active(active_power == PowerProfile::BatterySaver);
                     apply_active_state(
                         &settings,
                         active_power,
@@ -1121,6 +1123,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             settings.auto_battery_saver,
                             detect_power_profile(),
                         );
+                        popover.set_battery_saver_active(active_power == PowerProfile::BatterySaver);
                         apply_active_state(
                             &settings,
                             active_power,
@@ -1240,6 +1243,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             settings.auto_battery_saver,
                             detect_power_profile(),
                         );
+                        popover.set_battery_saver_active(active_power == PowerProfile::BatterySaver);
                         apply_active_state(
                             &settings,
                             active_power,

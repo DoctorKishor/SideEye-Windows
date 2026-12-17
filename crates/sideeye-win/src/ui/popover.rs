@@ -3,9 +3,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use egui::{
+    epaint::{Mesh, PathShape, PathStroke},
     Align, Color32, ColorImage, CornerRadius, Context, Event, FontId, Key, Layout, Modifiers,
-    MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, RichText, Sense, Stroke, TextureHandle,
-    TextureOptions, Vec2,
+    MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, RichText, Sense, Shape, Stroke,
+    TextureHandle, TextureOptions, Vec2,
 };
 use egui_directx11::{split_output, Renderer};
 use sideeye_core::{ShieldOutput, ShieldReason};
@@ -153,6 +154,7 @@ struct RenderSnapshot {
     camera_status: CameraStatus,
     auth_locked: bool,
     update_state: UpdateUiState,
+    battery_saver_active: bool,
 }
 
 #[derive(Default)]
@@ -188,6 +190,7 @@ pub struct PopoverWindow {
     brand_tex: TextureHandle,
     camera_tex: Option<TextureHandle>,
     mirrored_buf: Vec<u8>,
+    battery_saver_active: bool,
 }
 
 impl Drop for PopoverWindow {
@@ -244,7 +247,12 @@ impl PopoverWindow {
             brand_tex,
             camera_tex: None,
             mirrored_buf: Vec::new(),
+            battery_saver_active: false,
         })
+    }
+
+    pub fn set_battery_saver_active(&mut self, active: bool) {
+        self.battery_saver_active = active;
     }
 
     /// Synchronizes Win32 close (`X` -> hide to tray) and resize events.
@@ -573,8 +581,10 @@ impl PopoverWindow {
             camera_status: camera_status.clone(),
             auth_locked,
             update_state: update_state.clone(),
+            battery_saver_active: self.battery_saver_active,
         });
         let inner_w = (self.current_logical_width - 28.0).max(260.0);
+        let battery_saver_active = self.battery_saver_active;
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
@@ -586,7 +596,7 @@ impl PopoverWindow {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        actions = draw_popover_ui(
+                        actions = draw_popover_ui_with_power(
                             ui,
                             settings,
                             output,
@@ -601,6 +611,7 @@ impl PopoverWindow {
                             cam_tex_id,
                             &mut self.recording_hotkey,
                             update_state,
+                            battery_saver_active,
                         );
                     });
                 });
@@ -682,7 +693,7 @@ impl PopoverWindow {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        let _ = draw_popover_ui(
+                        let _ = draw_popover_ui_with_power(
                             ui,
                             &mut snap.settings,
                             &snap.output,
@@ -697,6 +708,7 @@ impl PopoverWindow {
                             cam_tex_id,
                             &mut recording,
                             &snap.update_state,
+                            snap.battery_saver_active,
                         );
                     });
                 });
@@ -725,6 +737,43 @@ fn draw_popover_ui(
     recording_hotkey: &mut Option<HotkeySlot>,
     update_state: &UpdateUiState,
 ) -> PopoverActions {
+    draw_popover_ui_with_power(
+        ui,
+        settings,
+        output,
+        faces,
+        auth_tags,
+        enrolled_faces,
+        enrollment,
+        enroll_notice,
+        camera_status,
+        auth_locked,
+        brand_tex_id,
+        cam_tex_id,
+        recording_hotkey,
+        update_state,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_popover_ui_with_power(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    output: &ShieldOutput,
+    faces: &[DetectedFace],
+    auth_tags: &[FaceAuthTag],
+    enrolled_faces: &mut [EnrolledFace],
+    enrollment: &EnrollmentProgress,
+    enroll_notice: Option<&str>,
+    camera_status: &CameraStatus,
+    auth_locked: bool,
+    brand_tex_id: Option<egui::TextureId>,
+    cam_tex_id: Option<egui::TextureId>,
+    recording_hotkey: &mut Option<HotkeySlot>,
+    update_state: &UpdateUiState,
+    battery_saver_active: bool,
+) -> PopoverActions {
     let mut actions = PopoverActions::default();
     ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
 
@@ -733,12 +782,27 @@ fn draw_popover_ui(
         draw_brand_header_icon(ui, brand_tex_id, settings.enabled, output.reason);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new("SideEye")
-                    .size(15.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SideEye")
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                if battery_saver_active {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(56, 48, 22))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Battery Saver")
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(255, 204, 77)),
+                            );
+                        });
+                }
+            });
             ui.label(
                 RichText::new(status_text(settings.enabled, camera_status, output, auth_locked))
                     .size(11.0)
@@ -885,6 +949,14 @@ fn draw_popover_ui(
     ) {
         actions.settings_changed = true;
         actions.autostart_changed = true;
+    }
+    if trigger_row(
+        ui,
+        "Auto energy saver on battery",
+        &mut settings.auto_battery_saver,
+        Some("Automatically switches to lower camera & UI rates when laptop is unplugged."),
+    ) {
+        actions.settings_changed = true;
     }
 
     if labeled_slider(
@@ -1519,22 +1591,151 @@ fn draw_camera_preview(
     }
 }
 
+fn ray_to_rect_edge(center: Pos2, dir: Vec2, rect: Rect) -> Pos2 {
+    let tx = if dir.x > 1e-5 {
+        (rect.right() - center.x) / dir.x
+    } else if dir.x < -1e-5 {
+        (rect.left() - center.x) / dir.x
+    } else {
+        f32::INFINITY
+    };
+    let ty = if dir.y > 1e-5 {
+        (rect.bottom() - center.y) / dir.y
+    } else if dir.y < -1e-5 {
+        (rect.top() - center.y) / dir.y
+    } else {
+        f32::INFINITY
+    };
+    center + dir * tx.min(ty).max(0.0)
+}
+
+fn draw_circular_mask(p: &egui::Painter, rect: Rect, center: Pos2, hole_r: f32) {
+    let mut ring_pts: Vec<(f32, Pos2, Pos2)> = Vec::with_capacity(68);
+    let steps = 64usize;
+    for k in 0..steps {
+        let ang = (k as f32) * std::f32::consts::TAU / (steps as f32);
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        ring_pts.push((
+            ang,
+            center + dir * hole_r,
+            ray_to_rect_edge(center, dir, rect),
+        ));
+    }
+    for corner in [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ] {
+        let v = corner - center;
+        let ang = v.y.atan2(v.x).rem_euclid(std::f32::consts::TAU);
+        let dir = v.normalized();
+        ring_pts.push((ang, center + dir * hole_r, corner));
+    }
+    ring_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut mesh = Mesh::default();
+    let shade = Color32::from_black_alpha(208);
+    let n = ring_pts.len();
+    for &(_, p_in, p_out) in &ring_pts {
+        mesh.colored_vertex(p_in, shade);
+        mesh.colored_vertex(p_out, shade);
+    }
+    for k in 0..n {
+        let next = (k + 1) % n;
+        let i0 = (k * 2) as u32;
+        let o0 = (k * 2 + 1) as u32;
+        let i1 = (next * 2) as u32;
+        let o1 = (next * 2 + 1) as u32;
+        mesh.add_triangle(i0, o0, i1);
+        mesh.add_triangle(i1, o0, o1);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+fn draw_glow_ribbon(p: &egui::Painter, pts: Vec<Pos2>) {
+    if pts.len() < 2 {
+        return;
+    }
+    p.add(Shape::Path(PathShape {
+        points: pts.clone(),
+        closed: false,
+        fill: Color32::TRANSPARENT,
+        stroke: PathStroke::new(8.5, Color32::from_rgba_unmultiplied(85, 225, 255, 52)),
+    }));
+    p.add(Shape::Path(PathShape {
+        points: pts.clone(),
+        closed: false,
+        fill: Color32::TRANSPARENT,
+        stroke: PathStroke::new(4.2, Color32::from_rgba_unmultiplied(125, 240, 255, 130)),
+    }));
+    p.add(Shape::Path(PathShape {
+        points: pts,
+        closed: false,
+        fill: Color32::TRANSPARENT,
+        stroke: PathStroke::new(1.7, Color32::from_rgba_unmultiplied(238, 252, 255, 215)),
+    }));
+}
+
 fn draw_face_id_overlay(
     p: &egui::Painter,
     rect: Rect,
     enrollment: &EnrollmentProgress,
     time_secs: f64,
 ) {
-    let center = rect.center() - Vec2::new(0.0, 6.0);
-    let ring_r = (rect.height() * 0.33).max(46.0);
+    let center = rect.center() - Vec2::new(0.0, 5.0);
+    let ring_r = (rect.height() * 0.34).max(46.0);
+    let hole_r = ring_r - 2.0;
     let pulse = 0.5 + 0.5 * (time_secs as f32 * 5.0).sin();
 
-    p.circle_stroke(
-        center,
-        ring_r + 14.0,
-        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
-    );
+    // 1. Dim everything outside the centered circular Face ID lens
+    draw_circular_mask(p, rect, center, hole_r);
 
+    // 2. Smooth twin convex 3D semicircular glowing ribbons (no arrow)
+    let arc_r = hole_r - 2.0;
+    let segs = 28usize;
+    let clamp_circle = |pt: Pos2| -> Pos2 {
+        let d = pt - center;
+        let len = d.length();
+        if len > arc_r {
+            center + d * (arc_r / len)
+        } else {
+            pt
+        }
+    };
+    if enrollment.center_locked {
+        let bow_y = (0.38 + enrollment.smooth_dy * 0.55).clamp(-0.85, 0.85);
+        let mut h_pts = Vec::with_capacity(segs + 1);
+        for k in 0..=segs {
+            let t = (k as f32 / segs as f32) * 2.0 - 1.0;
+            let curve = (1.0 - t * t).max(0.0).sqrt();
+            h_pts.push(clamp_circle(Pos2::new(
+                center.x + t * arc_r,
+                center.y + bow_y * arc_r * curve,
+            )));
+        }
+        draw_glow_ribbon(p, h_pts);
+
+        let bow_x = (-0.28 + enrollment.smooth_dx * 0.75).clamp(-0.85, 0.85);
+        let mut v_pts = Vec::with_capacity(segs + 1);
+        for k in 0..=segs {
+            let t = (k as f32 / segs as f32) * 2.0 - 1.0;
+            let curve = (1.0 - t * t).max(0.0).sqrt();
+            v_pts.push(clamp_circle(Pos2::new(
+                center.x + bow_x * arc_r * curve,
+                center.y + t * arc_r,
+            )));
+        }
+        draw_glow_ribbon(p, v_pts);
+    } else {
+        p.circle_stroke(
+            center,
+            hole_r - 1.0,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(115, 225, 255, (120.0 + 95.0 * pulse) as u8)),
+        );
+    }
+
+    // 3. 60 densely packed rounded radial ticks around the perimeter
     let sector_count = 60usize;
     for s in 0..sector_count {
         let angle = (s as f32) * std::f32::consts::TAU / (sector_count as f32);
@@ -1542,46 +1743,32 @@ fn draw_face_id_overlay(
         let done = (enrollment.face_id_sectors & (1u64 << s)) != 0;
         let is_target = enrollment.target_angle_rad.is_some_and(|t| {
             let d = (angle - t).sin().atan2((angle - t).cos()).abs();
-            d < 0.36
+            d < 0.28
         });
 
         let (inner_r, outer_r, stroke) = if done {
             (
-                ring_r - 2.0,
-                ring_r + 11.0,
-                Stroke::new(2.2, Color32::from_rgb(52, 211, 128)),
+                ring_r + 2.0,
+                ring_r + 17.0,
+                Stroke::new(2.4, Color32::from_rgb(48, 209, 88)),
             )
         } else if is_target {
-            let alpha = (145.0 + 100.0 * pulse) as u8;
             (
-                ring_r - 1.0,
-                ring_r + 12.0,
-                Stroke::new(2.2, Color32::from_rgba_unmultiplied(70, 175, 255, alpha)),
+                ring_r + 2.0,
+                ring_r + 13.0,
+                Stroke::new(
+                    2.0,
+                    Color32::from_rgba_unmultiplied(90, 210, 255, (140.0 + 95.0 * pulse) as u8),
+                ),
             )
         } else {
             (
-                ring_r,
-                ring_r + 8.0,
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(185, 190, 200, 110)),
+                ring_r + 2.0,
+                ring_r + 10.0,
+                Stroke::new(1.7, Color32::from_rgba_unmultiplied(150, 155, 165, 145)),
             )
         };
         p.line_segment([center + dir * inner_r, center + dir * outer_r], stroke);
-    }
-
-    if enrollment.center_locked {
-        let ga = enrollment.smooth_dy.atan2(enrollment.smooth_dx);
-        let gd = Vec2::new(ga.cos(), ga.sin());
-        let mag = enrollment.smooth_dx.hypot(enrollment.smooth_dy).clamp(0.24, 1.0);
-        let start = center + gd * 8.0;
-        let tip = center + gd * (14.0 + (ring_r - 18.0) * mag);
-        let ghost_color = Color32::from_rgba_unmultiplied(180, 255, 215, 195);
-        p.line_segment([start, tip], Stroke::new(3.0, ghost_color));
-    } else {
-        p.circle_stroke(
-            center,
-            18.0 + 3.0 * pulse,
-            Stroke::new(2.0, Color32::from_rgba_unmultiplied(90, 190, 255, 200)),
-        );
     }
 
     if !enrollment.prompt.is_empty() {
@@ -1599,7 +1786,7 @@ fn draw_face_id_overlay(
         p.rect_filled(
             pill_rect,
             CornerRadius::same(10),
-            Color32::from_black_alpha(185),
+            Color32::from_black_alpha(195),
         );
         p.galley(
             pill_rect.left_top() + Vec2::new(8.0, 3.0),
@@ -3023,5 +3210,132 @@ mod tests {
         }
         assert!(clicked_actions.window_clear_changed);
         assert!(!settings.keep_window_clear);
+    }
+
+    #[test]
+    fn face_id_circular_mask_60_ticks_and_battery_toggle() {
+        let mut settings = Settings::default();
+        assert!(settings.auto_battery_saver);
+        let output = ShieldOutput::CLEAR;
+        let mut enrolled = Vec::new();
+        let enroll = EnrollmentProgress {
+            active: true,
+            label: "Face 1".to_string(),
+            collected: 30,
+            target: 60,
+            face_id_sectors: (1u64 << 30) - 1,
+            smooth_dx: 0.45,
+            smooth_dy: -0.20,
+            target_angle_rad: Some(std::f32::consts::PI),
+            prompt: "Move your head slowly to complete the circle".to_string(),
+            center_locked: true,
+        };
+        let update_ui = UpdateUiState::default();
+        let ctx = Context::default();
+
+        fn has_mesh(shape: &egui::epaint::Shape) -> bool {
+            match shape {
+                egui::epaint::Shape::Mesh(_) => true,
+                egui::epaint::Shape::Vec(vec) => vec.iter().any(has_mesh),
+                _ => false,
+            }
+        }
+        fn find_text(shape: &egui::epaint::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        Some(ts.pos)
+                    } else {
+                        None
+                    }
+                }
+                egui::epaint::Shape::Vec(vec) => vec.iter().find_map(|s| find_text(s, needle)),
+                _ => None,
+            }
+        }
+
+        let full = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = draw_popover_ui_with_power(
+                        ui,
+                        &mut settings,
+                        &output,
+                        &[],
+                        &[],
+                        &mut enrolled,
+                        &enroll,
+                        None,
+                        &CameraStatus::Active,
+                        false,
+                        None,
+                        None,
+                        &mut None,
+                        &update_ui,
+                        true,
+                    );
+                });
+            },
+        );
+        let found_mask_mesh = full.shapes.iter().any(|cs| has_mesh(&cs.shape));
+        let found_finish = full.shapes.iter().any(|cs| find_text(&cs.shape, "Finish").is_some());
+        let found_battery_badge = full
+            .shapes
+            .iter()
+            .any(|cs| find_text(&cs.shape, "Battery Saver").is_some());
+        let toggle_pos = full
+            .shapes
+            .iter()
+            .find_map(|cs| find_text(&cs.shape, "Auto energy saver on battery"));
+
+        assert!(found_mask_mesh, "dark annulus Mesh mask should dim outside Face ID circle");
+        assert!(!found_finish, "Finish shortcut must not appear when 60/60 completion is required");
+        assert!(found_battery_badge, "Battery Saver indicator must show when unplugged");
+        let tp = toggle_pos.expect("Auto energy saver on battery toggle missing");
+
+        let click = Pos2::new(330.0, tp.y + 8.0);
+        for pressed in [true, false] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(click),
+                        Event::PointerButton {
+                            pos: click,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = draw_popover_ui_with_power(
+                            ui,
+                            &mut settings,
+                            &output,
+                            &[],
+                            &[],
+                            &mut enrolled,
+                            &enroll,
+                            None,
+                            &CameraStatus::Active,
+                            false,
+                            None,
+                            None,
+                            &mut None,
+                            &update_ui,
+                            true,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(!settings.auto_battery_saver);
     }
 }

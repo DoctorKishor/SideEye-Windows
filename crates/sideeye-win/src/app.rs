@@ -136,9 +136,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         settings.save();
     }
 
-    let mut engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
     let mut overlay = ShieldOverlayController::new(settings.blur_strength, settings.multi_monitor);
     overlay.rebuild_monitors();
+    let mut engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
+    engine.config.monitor_span = overlay.monitor_span();
 
     let mut coord_events = Box::new(CoordEvents::default());
     let coord_hwnd = create_coord_hwnd(&mut *coord_events)?;
@@ -270,6 +271,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
             if coord_events.display_changed {
                 coord_events.display_changed = false;
                 overlay.rebuild_monitors();
+                engine.config.monitor_span = overlay.monitor_span();
             }
 
             if coord_events.emergency_unlock {
@@ -902,6 +904,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                     if pa.multi_monitor_changed {
                         overlay.set_multi_monitor(settings.multi_monitor);
+                        engine.config.monitor_span = overlay.monitor_span();
                     }
                     if pa.autostart_changed {
                         crate::settings::sync_autostart(settings.start_with_windows);
@@ -1132,8 +1135,11 @@ impl Drop for HighResFrameTimer {
 }
 
 fn reset_settings_to_defaults(settings: &mut Settings, engine: &mut ShieldEngine) {
+    let span = engine.config.monitor_span;
     *settings = Settings::default();
-    *engine = ShieldEngine::new(settings.engine_config(), None);
+    let mut cfg = settings.engine_config();
+    cfg.monitor_span = span;
+    *engine = ShieldEngine::new(cfg, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1293,6 +1299,7 @@ fn apply_active_state(
     enrolled_faces: &[EnrolledFace],
 ) {
     engine.config = settings.engine_config();
+    engine.config.monitor_span = overlay.monitor_span();
     overlay.max_radius = settings.blur_strength;
     flags
         .look_away_enabled
@@ -1325,6 +1332,7 @@ fn apply_active_state(
         *last_secondary_unauthorized = false;
         flags.mismatch_active.store(false, Ordering::Relaxed);
         *engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
+        engine.config.monitor_span = overlay.monitor_span();
     }
 }
 

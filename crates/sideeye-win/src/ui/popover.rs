@@ -669,6 +669,8 @@ impl PopoverWindow {
     }
 }
 
+pub(crate) const COMFORT_ZONE_RANGE: std::ops::RangeInclusive<f64> = 5.0..=60.0;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_popover_ui(
     ui: &mut egui::Ui,
@@ -842,7 +844,7 @@ fn draw_popover_ui(
         ui,
         "Comfort zone",
         &mut settings.comfort_zone,
-        5.0..=30.0,
+        COMFORT_ZONE_RANGE.clone(),
         "°",
     ) {
         actions.settings_changed = true;
@@ -2723,5 +2725,10 @@ mod tests {
         );
         assert!(press.start_update || release.start_update);
         assert!(!release.check_updates);
+    }
+
+    #[test]
+    fn comfort_zone_range_allows_up_to_60_degrees() {
+        assert_eq!(COMFORT_ZONE_RANGE, 5.0..=60.0);
     }
 }

@@ -312,12 +312,22 @@ impl OverlayRenderer {
         state: &ShieldState,
         max_radius: f64,
     ) {
-        let hiddenness = state.hiddenness();
+        let mask_geom = state.front_mask_geometry(self.width as f64, self.height as f64);
+        self.render_with_mask(desktop_srv, state, max_radius, mask_geom, state.hiddenness(), false);
+    }
+
+    pub fn render_with_mask(
+        &self,
+        desktop_srv: Option<&ID3D11ShaderResourceView>,
+        state: &ShieldState,
+        max_radius: f64,
+        mask_geom: FrontMaskGeometry,
+        badge_hiddenness: f64,
+        force_badge: bool,
+    ) {
         let sweeping = state.is_sweeping();
         let strength = state.strength() as f32;
         let blur_radius = (max_radius * state.strength()) as f32;
-        let mask_geom: FrontMaskGeometry =
-            state.front_mask_geometry(self.width as f64, self.height as f64);
 
         let mut params = BlurParams {
             texel_size: [1.0 / self.half_w as f32, 1.0 / self.half_h as f32],
@@ -400,8 +410,8 @@ impl OverlayRenderer {
             ctx.OMSetRenderTargets(None, None);
 
             // 5. Centered Shield Badge via Direct2D/DirectWrite
-            if self.shows_badge {
-                let vis = badge_visibility(hiddenness) as f32;
+            if self.shows_badge || force_badge {
+                let vis = badge_visibility(badge_hiddenness) as f32;
                 if vis > 0.002 {
                     self.draw_badge(state.reason(), vis);
                 }

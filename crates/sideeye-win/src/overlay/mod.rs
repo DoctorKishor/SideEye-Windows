@@ -3,7 +3,7 @@ pub mod renderer;
 
 use std::time::Instant;
 
-use sideeye_core::{ShieldReason, ShieldState, SweepDirection};
+use sideeye_core::{DesktopRect, MonitorSpan, ShieldReason, ShieldState, SweepDirection};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -32,6 +32,7 @@ struct MonitorInfo {
 
 struct MonitorSurface {
     hwnd: HWND,
+    rect: RECT,
     duplicator: MonitorDuplicator,
     renderer: OverlayRenderer,
     visible: bool,
@@ -50,6 +51,9 @@ pub struct ShieldOverlayController {
     pub multi_monitor: bool,
     state: ShieldState,
     surfaces: Vec<MonitorSurface>,
+    desktop_union: DesktopRect,
+    primary_rect: DesktopRect,
+    monitor_span: MonitorSpan,
     last_tick: Instant,
     class_registered: bool,
 }
@@ -61,9 +65,16 @@ impl ShieldOverlayController {
             multi_monitor,
             state: ShieldState::new(),
             surfaces: Vec::new(),
+            desktop_union: DesktopRect::new(0.0, 0.0, 0.0, 0.0),
+            primary_rect: DesktopRect::new(0.0, 0.0, 0.0, 0.0),
+            monitor_span: MonitorSpan::default(),
             last_tick: Instant::now(),
             class_registered: false,
         }
+    }
+
+    pub fn monitor_span(&self) -> MonitorSpan {
+        self.monitor_span
     }
 
     pub fn hiddenness(&self) -> f64 {
@@ -126,6 +137,15 @@ impl ShieldOverlayController {
     pub fn rebuild_monitors(&mut self) {
         self.surfaces.clear();
         let monitors = enumerate_monitors(self.multi_monitor);
+        let raw_rects: Vec<(RECT, bool)> = monitors
+            .iter()
+            .map(|m| (m.rect, m.is_primary))
+            .collect();
+        let (union, primary_rect, span) = compute_desktop_layout(&raw_rects);
+        self.desktop_union = union;
+        self.primary_rect = primary_rect;
+        self.monitor_span = span;
+
         if !self.class_registered {
             register_overlay_class();
             self.class_registered = true;
@@ -159,7 +179,46 @@ impl ShieldOverlayController {
             self.rebuild_monitors();
         }
 
+        let sweeping = self.state.is_sweeping();
+        let pw = self.primary_rect.width();
+        let ph = self.primary_rect.height();
+
         for s in &mut self.surfaces {
+            let mon_rect = DesktopRect::new(
+                s.rect.left as f64,
+                s.rect.top as f64,
+                s.rect.right as f64,
+                s.rect.bottom as f64,
+            );
+            let mon_w = mon_rect.width().max(1.0);
+            let mon_h = mon_rect.height().max(1.0);
+
+            let (mask_geom, max_m, center_m) = if sweeping {
+                let geom = self.state.front_mask_geometry_for_monitor(
+                    self.desktop_union,
+                    mon_rect,
+                    pw,
+                    ph,
+                );
+                let (_min_m, max_m, center_m) =
+                    self.state.monitor_mask_range(geom, mon_w, mon_h);
+                (geom, max_m, center_m)
+            } else {
+                let geom = self.state.front_mask_geometry(mon_w, mon_h);
+                (geom, self.state.hiddenness(), self.state.hiddenness())
+            };
+
+            if sweeping && max_m * self.state.strength() < 0.004 {
+                if s.visible {
+                    unsafe {
+                        let _ = ShowWindow(s.hwnd, SW_HIDE);
+                    }
+                    s.duplicator.release_duplication();
+                    s.visible = false;
+                }
+                continue;
+            }
+
             if !s.visible {
                 unsafe {
                     let _ = ShowWindow(s.hwnd, SW_SHOWNA);
@@ -176,10 +235,55 @@ impl ShieldOverlayController {
                 s.visible = true;
             }
             s.duplicator.acquire_latest();
-            s.renderer
-                .render(s.duplicator.desktop_srv(), &self.state, self.max_radius);
+            let badge_hidden = if sweeping {
+                center_m
+            } else {
+                self.state.hiddenness()
+            };
+            let force_badge = sweeping && center_m >= 0.80;
+            s.renderer.render_with_mask(
+                s.duplicator.desktop_srv(),
+                &self.state,
+                self.max_radius,
+                mask_geom,
+                badge_hidden,
+                force_badge,
+            );
         }
     }
+}
+
+pub(crate) fn compute_desktop_layout(rects: &[(RECT, bool)]) -> (DesktopRect, DesktopRect, MonitorSpan) {
+    let Some(&(first_rect, _)) = rects.first() else {
+        return (
+            DesktopRect::new(0.0, 0.0, 0.0, 0.0),
+            DesktopRect::new(0.0, 0.0, 0.0, 0.0),
+            MonitorSpan::default(),
+        );
+    };
+    let mut min_l = first_rect.left;
+    let mut min_t = first_rect.top;
+    let mut max_r = first_rect.right;
+    let mut max_b = first_rect.bottom;
+    let mut prim = first_rect;
+    for &(r, is_primary) in rects {
+        min_l = min_l.min(r.left);
+        min_t = min_t.min(r.top);
+        max_r = max_r.max(r.right);
+        max_b = max_b.max(r.bottom);
+        if is_primary {
+            prim = r;
+        }
+    }
+    let union = DesktopRect::new(min_l as f64, min_t as f64, max_r as f64, max_b as f64);
+    let prim_rect = DesktopRect::new(
+        prim.left as f64,
+        prim.top as f64,
+        prim.right as f64,
+        prim.bottom as f64,
+    );
+    let span = MonitorSpan::from_desktop(union, prim_rect);
+    (union, prim_rect, span)
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -256,6 +360,7 @@ fn create_monitor_surface(mon: MonitorInfo, shows_badge: bool) -> Result<Monitor
 
     Ok(MonitorSurface {
         hwnd,
+        rect: mon.rect,
         duplicator,
         renderer,
         visible: false,
@@ -306,4 +411,55 @@ unsafe extern "system" fn enum_monitor_cb(
         });
     }
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sideeye_core::{DesktopRect, MonitorSpan};
+
+    #[test]
+    fn computes_monitor_span_from_win32_rects() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let left = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let right = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let above = RECT {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 0,
+        };
+
+        let (union, prim_rect, span) = compute_desktop_layout(&[
+            (left, false),
+            (primary, true),
+            (right, false),
+            (above, false),
+        ]);
+        assert_eq!(union, DesktopRect::new(-1920.0, -1080.0, 3840.0, 1080.0));
+        assert_eq!(prim_rect, DesktopRect::new(0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(span, MonitorSpan::from_desktop(union, prim_rect));
+        assert!((span.extra_left - 1.0).abs() < 1e-9);
+        assert!((span.extra_right - 1.0).abs() < 1e-9);
+        assert!((span.extra_above - 1.0).abs() < 1e-9);
+        assert!((span.extra_below - 0.0).abs() < 1e-9);
+
+        let ctrl = ShieldOverlayController::new(48.0, true);
+        assert_eq!(ctrl.monitor_span(), MonitorSpan::default());
+    }
 }

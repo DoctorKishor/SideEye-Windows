@@ -76,6 +76,13 @@ pub struct EnrollmentProgress {
     pub label: String,
     pub collected: usize,
     pub target: usize,
+    pub face_id_sectors: u16,
+    pub pointer_angle_rad: f32,
+    pub pointer_magnitude: f32,
+    pub target_angle_rad: Option<f32>,
+    pub prompt: String,
+    pub center_locked: bool,
+    pub can_finish_early: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2465,7 +2472,8 @@ mod tests {
             active: true,
             label: "Face 1".to_string(),
             collected: 1,
-            target: 5,
+            target: 16,
+            ..Default::default()
         };
         let _ = pop.render(
             &mut settings,

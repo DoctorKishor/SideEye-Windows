@@ -138,6 +138,8 @@ pub struct Settings {
     pub multi_monitor: bool,
     /// Launch SideEye automatically on Windows sign-in.
     pub start_with_windows: bool,
+    /// Keep SideEye settings window unblurred and excluded from blur capture while open.
+    pub keep_window_clear: bool,
     /// Silently check GitHub Releases for newer versions when SideEye opens.
     pub auto_check_updates: bool,
     /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
@@ -171,6 +173,7 @@ impl Default for Settings {
             blur_strength: 48.0,
             multi_monitor: true,
             start_with_windows: false,
+            keep_window_clear: true,
             auto_check_updates: true,
             authorized_faces_only: false,
             face_similarity_threshold: 0.42,
@@ -190,6 +193,8 @@ pub struct EnrolledFace {
     pub id: u64,
     pub label: String,
     pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub extra_embeddings: Vec<Vec<f32>>,
 }
 
 pub fn authorized_faces_path() -> PathBuf {
@@ -253,7 +258,13 @@ pub fn best_face_match<'a>(
 ) -> Option<(&'a EnrolledFace, f32)> {
     profiles
         .iter()
-        .map(|p| (p, cosine_similarity(embedding, &p.embedding)))
+        .map(|p| {
+            let mut best = cosine_similarity(embedding, &p.embedding);
+            for extra in &p.extra_embeddings {
+                best = best.max(cosine_similarity(embedding, extra));
+            }
+            (p, best)
+        })
         .max_by(|(_, sa), (_, sb)| sa.total_cmp(sb))
 }
 
@@ -459,11 +470,13 @@ mod tests {
                 id: 1,
                 label: "Face 1".to_string(),
                 embedding: vec![1.0, 0.0, 0.0],
+                extra_embeddings: vec![vec![0.0, 0.0, 1.0]],
             },
             EnrolledFace {
                 id: 2,
                 label: "Face 2".to_string(),
                 embedding: vec![0.0, 1.0, 0.0],
+                extra_embeddings: vec![],
             },
         ];
         save_enrolled_to_path(&path, &profiles);
@@ -476,6 +489,20 @@ mod tests {
         let (matched, score) = best_face_match(&query, &loaded).unwrap();
         assert_eq!(matched.label, "Face 2");
         assert!(score > 0.98);
+
+        // Multi-angle match hits `extra_embeddings` even when front centroid is perpendicular.
+        let side_query = vec![0.05, 0.0, 0.998];
+        let (side_matched, side_score) = best_face_match(&side_query, &loaded).unwrap();
+        assert_eq!(side_matched.label, "Face 1");
+        assert!(side_score > 0.98);
+
+        // Legacy JSON without `extra_embeddings` deserializes cleanly.
+        let legacy_json = r#"[{"id":7,"label":"Legacy","embedding":[1.0,0.0,0.0]}]"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy_loaded = load_enrolled_from_path(&path);
+        assert_eq!(legacy_loaded.len(), 1);
+        assert!(legacy_loaded[0].extra_embeddings.is_empty());
+        assert!(Settings::default().keep_window_clear);
 
         let _ = fs::remove_dir_all(&dir);
     }

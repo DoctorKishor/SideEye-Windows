@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sideeye_core::{FaceSample, ShieldEngine, ShieldOutput, ShieldReason, SweepDirection};
+use sideeye_core::{
+    FaceSample, HeadPose, ShieldEngine, ShieldOutput, ShieldReason, SweepDirection,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -60,9 +62,16 @@ const POPOVER_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 const EMBED_REFRESH_SECS: f64 = 1.5;
 /// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
 const MISMATCH_RECHECK_SECS: f64 = 0.4;
-/// Minimum interval between enrollment samples (~0.5s total for 5 samples).
+/// Minimum interval between enrollment samples (~0.10s per angle sample).
 const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
-const ENROLL_TARGET_SAMPLES: usize = 5;
+const FACE_ID_CENTER_SAMPLES: usize = 3;
+const FACE_ID_SECTORS: usize = 16;
+const FACE_ID_MIN_SECTORS_COMPLETE: u32 = 12;
+const FACE_ID_MIN_SECTORS_EARLY: u32 = 4;
+const FACE_ID_SWEEP_RADIUS_DEG: f32 = 10.5;
+const FACE_ID_FRONTAL_YAW_LIMIT: f64 = 32.0;
+const FACE_ID_FRONTAL_PITCH_LIMIT: f64 = 26.0;
+const SESSION_VERIFY_GRACE_SECS: f64 = 1.5;
 const MISMATCH_LOCK_STRIKES: u8 = 3;
 const DUPLICATE_ENROLL_SIMILARITY: f32 = 0.75;
 const ENROLL_NOTICE_SECS: f64 = 4.0;
@@ -96,7 +105,105 @@ enum WorkerMsg {
 
 struct EnrollmentCollector {
     label: String,
-    samples: Vec<Vec<f32>>,
+    center_samples: Vec<Vec<f32>>,
+    base_yaw_sum: f64,
+    base_pitch_sum: f64,
+    base_yaw: f64,
+    base_pitch: f64,
+    center_locked: bool,
+    sectors: u16,
+    last_sector: Option<usize>,
+    cardinal_mask: u8,
+    cardinal_samples: [Vec<Vec<f32>>; 4],
+    pointer_angle_rad: f32,
+    pointer_magnitude: f32,
+    face_present: bool,
+}
+
+impl EnrollmentCollector {
+    fn new(label: String) -> Self {
+        Self {
+            label,
+            center_samples: Vec::with_capacity(FACE_ID_CENTER_SAMPLES),
+            base_yaw_sum: 0.0,
+            base_pitch_sum: 0.0,
+            base_yaw: 0.0,
+            base_pitch: 0.0,
+            center_locked: false,
+            sectors: 0,
+            last_sector: None,
+            cardinal_mask: 0,
+            cardinal_samples: Default::default(),
+            pointer_angle_rad: 0.0,
+            pointer_magnitude: 0.0,
+            face_present: true,
+        }
+    }
+
+    fn next_target(&self) -> (String, Option<f32>) {
+        if !self.face_present {
+            return ("Center your face in frame".to_string(), None);
+        }
+        if !self.center_locked {
+            return ("Look straight at the camera".to_string(), None);
+        }
+        // Prompt uncovered cardinal directions first: Left (pi), Right (0), Up (-pi/2), Down (+pi/2).
+        if (self.cardinal_mask & (1 << 2)) == 0 {
+            return (
+                "Turn slowly left".to_string(),
+                Some(std::f32::consts::PI),
+            );
+        }
+        if (self.cardinal_mask & (1 << 0)) == 0 {
+            return ("Turn slowly right".to_string(), Some(0.0));
+        }
+        if (self.cardinal_mask & (1 << 3)) == 0 {
+            return (
+                "Tilt slightly up".to_string(),
+                Some(-std::f32::consts::FRAC_PI_2),
+            );
+        }
+        if (self.cardinal_mask & (1 << 1)) == 0 {
+            return (
+                "Tilt slightly down".to_string(),
+                Some(std::f32::consts::FRAC_PI_2),
+            );
+        }
+        for s in 0..FACE_ID_SECTORS {
+            if (self.sectors & (1u16 << s)) == 0 {
+                let angle = (s as f32) * std::f32::consts::TAU / (FACE_ID_SECTORS as f32);
+                return ("Slowly rotate head in a circle".to_string(), Some(angle));
+            }
+        }
+        ("Complete!".to_string(), None)
+    }
+
+    fn to_progress(&self) -> EnrollmentProgress {
+        let (prompt, target_angle_rad) = self.next_target();
+        let lit = self.sectors.count_ones() as usize;
+        EnrollmentProgress {
+            active: true,
+            label: self.label.clone(),
+            collected: if self.center_locked {
+                lit
+            } else {
+                self.center_samples.len()
+            },
+            target: if self.center_locked {
+                FACE_ID_SECTORS
+            } else {
+                FACE_ID_CENTER_SAMPLES
+            },
+            face_id_sectors: self.sectors,
+            pointer_angle_rad: self.pointer_angle_rad,
+            pointer_magnitude: self.pointer_magnitude,
+            target_angle_rad,
+            prompt,
+            center_locked: self.center_locked,
+            can_finish_early: self.center_locked
+                && self.sectors.count_ones() >= FACE_ID_MIN_SECTORS_EARLY,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -207,6 +314,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     let mut auth_tags: Vec<FaceAuthTag> = Vec::new();
     let mut mismatch_streak: u8 = 0;
     let mut last_secondary_unauthorized = false;
+    let mut primary_verified_in_session = false;
+    let mut last_primary_seen_time: Option<f64> = None;
     let mut enrollment: Option<EnrollmentCollector> = None;
     let mut enroll_notice: Option<(String, Instant)> = None;
     let mut update_ui = UpdateUiState::default();
@@ -476,15 +585,22 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             flags.auth_enabled.store(false, Ordering::Relaxed);
                         }
 
-                        // Handle enrollment capture samples
-                        if let Some(emb) = enroll_embedding {
-                            if enrollment.is_some() {
-                                popover_needs_repaint = true;
-                            }
-                            if let Some(notice) = process_enrollment_sample(
+                        let primary_idx = faces
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.sample.area.total_cmp(&b.sample.area))
+                            .map(|(i, _)| i);
+
+                        // Handle interactive Face ID multi-angle enrollment
+                        if enrollment.is_some() {
+                            let primary_sample = primary_idx.map(|i| &faces[i].sample);
+                            popover_needs_repaint = true;
+                            if let Some(notice) = process_enrollment_frame(
                                 &mut enrolled_faces,
                                 &mut enrollment,
-                                emb,
+                                primary_sample,
+                                enroll_embedding,
+                                time_secs,
                             ) {
                                 save_enrolled_faces(&enrolled_faces);
                                 if let Some(msg) = notice {
@@ -493,6 +609,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 flags.enrolling.store(false, Ordering::Relaxed);
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
+                                primary_verified_in_session = true;
+                                last_primary_seen_time = Some(time_secs);
                                 flags.mismatch_active.store(false, Ordering::Relaxed);
                                 flags
                                     .auth_enabled
@@ -510,20 +628,21 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 .check_intruder_auth
                                 .store(settings.intruder_enabled, Ordering::Relaxed);
 
-                            let primary_idx = faces
-                                .iter()
-                                .enumerate()
-                                .max_by(|(_, a), (_, b)| a.sample.area.total_cmp(&b.sample.area))
-                                .map(|(i, _)| i);
-
                             if auth_active {
                                 if faces.is_empty() {
                                     auth_tags.clear();
                                     mismatch_streak = 0;
                                     last_secondary_unauthorized = false;
+                                    if last_primary_seen_time
+                                        .map(|t| time_secs - t > SESSION_VERIFY_GRACE_SECS)
+                                        .unwrap_or(true)
+                                    {
+                                        primary_verified_in_session = false;
+                                    }
                                     flags.mismatch_active.store(false, Ordering::Relaxed);
                                     engine.set_unauthorized_primary(false);
                                 } else {
+                                    last_primary_seen_time = Some(time_secs);
                                     let has_new_embeddings =
                                         embeddings.iter().any(|e| e.is_some());
                                     if has_new_embeddings {
@@ -549,17 +668,26 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                         if let Some(pidx) = primary_idx {
                                             match auth_tags.get(pidx) {
                                                 Some(FaceAuthTag::Authorized { .. }) => {
+                                                    primary_verified_in_session = true;
                                                     mismatch_streak = 0;
                                                     flags
                                                         .mismatch_active
                                                         .store(false, Ordering::Relaxed);
                                                 }
                                                 Some(FaceAuthTag::Unknown { .. }) => {
-                                                    mismatch_streak =
-                                                        mismatch_streak.saturating_add(1);
-                                                    flags
-                                                        .mismatch_active
-                                                        .store(true, Ordering::Relaxed);
+                                                    if should_pause_mismatch_for_angle(
+                                                        primary_verified_in_session,
+                                                        &faces[pidx].sample,
+                                                        engine.center,
+                                                    ) {
+                                                        auth_tags[pidx] = FaceAuthTag::Unchecked;
+                                                    } else {
+                                                        mismatch_streak =
+                                                            mismatch_streak.saturating_add(1);
+                                                        flags
+                                                            .mismatch_active
+                                                            .store(true, Ordering::Relaxed);
+                                                    }
                                                 }
                                                 _ => {}
                                             }
@@ -598,6 +726,8 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 auth_tags.clear();
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
+                                primary_verified_in_session = false;
+                                last_primary_seen_time = None;
                                 flags.mismatch_active.store(false, Ordering::Relaxed);
                                 engine.set_unauthorized_primary(false);
                             }
@@ -758,12 +888,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 if has_input || popover_needs_repaint || due {
                     last_popover_render = Instant::now();
                     let enroll_progress = match &enrollment {
-                        Some(col) => EnrollmentProgress {
-                            active: true,
-                            label: col.label.clone(),
-                            collected: col.samples.len(),
-                            target: ENROLL_TARGET_SAMPLES,
-                        },
+                        Some(col) => col.to_progress(),
                         None => EnrollmentProgress::default(),
                     };
                     let auth_locked = settings.authorized_faces_only
@@ -1185,56 +1310,171 @@ fn should_revert_empty_auth(
     settings.authorized_faces_only && enrolled_faces.is_empty() && enrollment.is_none()
 }
 
-/// Processes one captured embedding sample for active enrollment.
-/// Returns `Some(notice)` when enrollment completes (either a newly added profile or
-/// `"Already enrolled as <Label>"` when similarity >= `DUPLICATE_ENROLL_SIMILARITY`).
-fn process_enrollment_sample(
-    enrolled_faces: &mut Vec<EnrolledFace>,
-    enrollment: &mut Option<EnrollmentCollector>,
-    emb: Vec<f32>,
-) -> Option<Option<String>> {
-    let col = enrollment.as_mut()?;
-    col.samples.push(emb);
-    if col.samples.len() < ENROLL_TARGET_SAMPLES {
+/// Pauses mismatch strikes for steep profile turns once the primary face is verified in the session.
+pub(crate) fn should_pause_mismatch_for_angle(
+    primary_verified_in_session: bool,
+    sample: &FaceSample,
+    center: Option<HeadPose>,
+) -> bool {
+    if !primary_verified_in_session {
+        return false;
+    }
+    let (cy, cp) = center.map(|c| (c.yaw, c.pitch)).unwrap_or((0.0, 0.0));
+    let rel_yaw = (sample.yaw - cy).abs();
+    let rel_pitch = (sample.pitch - cp).abs();
+    rel_yaw > FACE_ID_FRONTAL_YAW_LIMIT
+        || rel_pitch > FACE_ID_FRONTAL_PITCH_LIMIT
+        || sample.yaw.abs() > 36.0
+        || sample.pitch.abs() > 30.0
+}
+
+fn average_normalized(samples: &[Vec<f32>]) -> Option<Vec<f32>> {
+    let first = samples.first()?;
+    let dim = first.len();
+    if dim == 0 {
         return None;
     }
-    let dim = col.samples[0].len();
     let mut avg = vec![0.0f32; dim];
-    for s in &col.samples {
-        for (a, &b) in avg.iter_mut().zip(s.iter()) {
-            *a += b;
+    let mut count = 0usize;
+    for s in samples {
+        if s.len() == dim {
+            for (a, &b) in avg.iter_mut().zip(s.iter()) {
+                *a += b;
+            }
+            count += 1;
         }
     }
-    let n = col.samples.len() as f32;
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / (count as f32);
     for v in &mut avg {
-        *v /= n;
+        *v *= inv;
     }
     l2_normalize(&mut avg);
+    Some(avg)
+}
 
-    let duplicate_match = best_face_match(&avg, enrolled_faces)
+fn finalize_enrollment(
+    enrolled_faces: &mut Vec<EnrolledFace>,
+    enrollment: &mut Option<EnrollmentCollector>,
+) -> Option<Option<String>> {
+    let col = enrollment.as_ref()?;
+    let front_avg = average_normalized(&col.center_samples)?;
+    let mut extras = Vec::new();
+    for bucket in &col.cardinal_samples {
+        if let Some(c) = average_normalized(bucket) {
+            extras.push(c);
+        }
+    }
+
+    let duplicate_match = best_face_match(&front_avg, enrolled_faces)
         .filter(|(_, score)| *score >= DUPLICATE_ENROLL_SIMILARITY)
         .map(|(profile, _)| (profile.id, profile.label.clone()));
 
+    let label = col.label.clone();
     let notice = if let Some((existing_id, existing_label)) = duplicate_match {
         if let Some(existing) = enrolled_faces.iter_mut().find(|f| f.id == existing_id) {
-            if existing.embedding.len() == avg.len() {
-                for (a, &b) in existing.embedding.iter_mut().zip(avg.iter()) {
+            if existing.embedding.len() == front_avg.len() {
+                for (a, &b) in existing.embedding.iter_mut().zip(front_avg.iter()) {
                     *a = 0.5 * *a + 0.5 * b;
                 }
                 l2_normalize(&mut existing.embedding);
+            }
+            if !extras.is_empty() {
+                existing.extra_embeddings = extras;
             }
         }
         Some(format!("Already enrolled as {existing_label}"))
     } else {
         enrolled_faces.push(EnrolledFace {
             id: next_face_id(enrolled_faces),
-            label: col.label.clone(),
-            embedding: avg,
+            label,
+            embedding: front_avg,
+            extra_embeddings: extras,
         });
         None
     };
     *enrollment = None;
     Some(notice)
+}
+
+/// Drives the Face ID center-lock + 360° head-sweep enrollment state machine.
+/// Returns `Some(notice)` once completed and saved into `enrolled_faces`.
+fn process_enrollment_frame(
+    enrolled_faces: &mut Vec<EnrolledFace>,
+    enrollment: &mut Option<EnrollmentCollector>,
+    primary_sample: Option<&FaceSample>,
+    emb: Option<Vec<f32>>,
+    _time_secs: f64,
+) -> Option<Option<String>> {
+    let col = enrollment.as_mut()?;
+    let Some(sample) = primary_sample else {
+        col.face_present = false;
+        col.pointer_magnitude = 0.0;
+        return None;
+    };
+    col.face_present = true;
+
+    if !col.center_locked {
+        col.pointer_magnitude = 0.0;
+        if sample.yaw.abs() <= 18.0 && sample.pitch.abs() <= 16.0 {
+            if let Some(e) = emb {
+                col.center_samples.push(e);
+                col.base_yaw_sum += sample.yaw;
+                col.base_pitch_sum += sample.pitch;
+                if col.center_samples.len() >= FACE_ID_CENTER_SAMPLES {
+                    let n = col.center_samples.len() as f64;
+                    col.base_yaw = col.base_yaw_sum / n;
+                    col.base_pitch = col.base_pitch_sum / n;
+                    col.center_locked = true;
+                }
+            }
+        }
+        return None;
+    }
+
+    // Mirrored camera directions: own left (+yaw) moves pointer left (-x); down (+pitch) moves down (+y).
+    let dx = -(sample.yaw - col.base_yaw) as f32;
+    let dy = (sample.pitch - col.base_pitch) as f32;
+    let radius = dx.hypot(dy);
+    col.pointer_magnitude = (radius / 20.0).clamp(0.0, 1.0);
+    let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+    if radius > 3.5 {
+        col.pointer_angle_rad = angle;
+    }
+
+    if radius >= FACE_ID_SWEEP_RADIUS_DEG {
+        let sector =
+            ((angle / std::f32::consts::TAU * (FACE_ID_SECTORS as f32)).round() as usize)
+                % FACE_ID_SECTORS;
+        col.sectors |= 1u16 << sector;
+        // Bridge 1-step adjacent sector gaps for smooth continuous sweep feedback.
+        if let Some(prev) = col.last_sector {
+            let cw = (sector + FACE_ID_SECTORS - prev) % FACE_ID_SECTORS;
+            let ccw = (prev + FACE_ID_SECTORS - sector) % FACE_ID_SECTORS;
+            if cw == 2 {
+                col.sectors |= 1u16 << ((prev + 1) % FACE_ID_SECTORS);
+            } else if ccw == 2 {
+                col.sectors |= 1u16 << ((sector + 1) % FACE_ID_SECTORS);
+            }
+        }
+        col.last_sector = Some(sector);
+
+        // Nearest cardinal bucket: 0=Right, 1=Down, 2=Left, 3=Up
+        let bucket = ((sector + 2) / 4) % 4;
+        col.cardinal_mask |= 1u8 << bucket;
+        if let Some(e) = emb {
+            if col.cardinal_samples[bucket].len() < 3 {
+                col.cardinal_samples[bucket].push(e);
+            }
+        }
+    }
+
+    if col.cardinal_mask == 0b1111 && col.sectors.count_ones() >= FACE_ID_MIN_SECTORS_COMPLETE {
+        return finalize_enrollment(enrolled_faces, enrollment);
+    }
+    None
 }
 
 fn start_enrollment(
@@ -1243,10 +1483,7 @@ fn start_enrollment(
     flags: &WorkerFlags,
 ) {
     let label = next_face_label(enrolled_faces);
-    *enrollment = Some(EnrollmentCollector {
-        label,
-        samples: Vec::with_capacity(ENROLL_TARGET_SAMPLES),
-    });
+    *enrollment = Some(EnrollmentCollector::new(label));
     flags.enrolling.store(true, Ordering::Relaxed);
     flags.cadence.store(CameraCadence::Fast as u8, Ordering::Relaxed);
 }
@@ -1657,19 +1894,31 @@ mod tests {
             "should not revert authorized_faces_only while enrollment is active"
         );
 
-        for _ in 0..(ENROLL_TARGET_SAMPLES - 1) {
+        for _ in 0..(FACE_ID_CENTER_SAMPLES - 1) {
             let mut sample = vec![0.0f32; 128];
             sample[0] = 1.0;
-            assert!(process_enrollment_sample(&mut enrolled_faces, &mut enrollment, sample).is_none());
+            assert!(process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(0.0, 0.0, 0.1)),
+                Some(sample),
+                0.1
+            )
+            .is_none());
             assert!(!should_revert_empty_auth(&settings, &enrolled_faces, &enrollment));
         }
 
-        let mut last_sample = vec![0.0f32; 128];
-        last_sample[0] = 1.0;
-        assert_eq!(
-            process_enrollment_sample(&mut enrolled_faces, &mut enrollment, last_sample),
-            Some(None)
-        );
+        let mut last_center = vec![0.0f32; 128];
+        last_center[0] = 1.0;
+        assert!(process_enrollment_frame(
+            &mut enrolled_faces,
+            &mut enrollment,
+            Some(&FaceSample::new(0.0, 0.0, 0.1)),
+            Some(last_center),
+            0.3
+        )
+        .is_none());
+        assert_eq!(finalize_enrollment(&mut enrolled_faces, &mut enrollment), Some(None));
         assert!(enrollment.is_none());
         assert_eq!(enrolled_faces.len(), 1);
         assert_eq!(enrolled_faces[0].label, "Face 1");
@@ -1679,14 +1928,20 @@ mod tests {
         // Re-enrolling a very similar face (similarity >= 0.75) updates the existing profile cleanly.
         enrolled_faces[0].label = "Kishor".to_string();
         start_enrollment(&enrolled_faces, &mut enrollment, &flags);
-        let mut dup_notice = None;
-        for _ in 0..ENROLL_TARGET_SAMPLES {
+        for i in 0..FACE_ID_CENTER_SAMPLES {
             let mut dup = vec![0.0f32; 128];
             dup[0] = 0.98;
             dup[1] = 0.2;
             l2_normalize(&mut dup);
-            dup_notice = process_enrollment_sample(&mut enrolled_faces, &mut enrollment, dup);
+            let _ = process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(0.0, 0.0, 0.1)),
+                Some(dup),
+                i as f64 * 0.1,
+            );
         }
+        let dup_notice = finalize_enrollment(&mut enrolled_faces, &mut enrollment);
         assert_eq!(
             dup_notice,
             Some(Some("Already enrolled as Kishor".to_string()))
@@ -1761,6 +2016,71 @@ mod tests {
         assert_eq!(
             compute_camera_cadence(false, false, true, true, 0.0, false, 2, true, 0.0, 15.0, 0, false),
             CameraCadence::Fast
+        );
+    }
+
+    #[test]
+    fn angle_aware_auth_pauses_strikes_after_session_verification() {
+        let front = FaceSample::new(4.0, 2.0, 0.10);
+        let steep = FaceSample::new(46.0, 3.0, 0.10);
+        assert!(!should_pause_mismatch_for_angle(false, &steep, None));
+        assert!(!should_pause_mismatch_for_angle(true, &front, None));
+        assert!(should_pause_mismatch_for_angle(true, &steep, None));
+    }
+
+    #[test]
+    fn face_id_enrollment_sweeps_360_sectors_and_saves_multi_angle_profile() {
+        let mut settings = Settings::default();
+        settings.authorized_faces_only = true;
+        let mut enrolled_faces: Vec<EnrolledFace> = Vec::new();
+        let mut enrollment: Option<EnrollmentCollector> = None;
+        let flags = Arc::new(WorkerFlags::default());
+
+        start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+        let mut emb_front = vec![0.0f32; 128];
+        emb_front[0] = 1.0;
+
+        // Capture center anchor samples.
+        for i in 0..3 {
+            let res = process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(2.0, -1.0, 0.10)),
+                Some(emb_front.clone()),
+                i as f64 * 0.15,
+            );
+            assert!(res.is_none());
+        }
+        assert!(enrollment.as_ref().unwrap().to_progress().center_locked);
+
+        // Sweep around all 16 directions (turn left/down/right/up in a circle).
+        let mut completed = None;
+        for step in 0..16 {
+            let angle = (step as f64) * std::f64::consts::TAU / 16.0;
+            // Mirrored dx = -(yaw - base_yaw), dy = pitch - base_pitch
+            let dyaw = -16.0 * angle.cos();
+            let dpitch = 16.0 * angle.sin();
+            let mut emb_dir = vec![0.0f32; 128];
+            emb_dir[0] = 0.7;
+            emb_dir[1 + (step % 4)] = 0.7;
+            l2_normalize(&mut emb_dir);
+            completed = process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(2.0 + dyaw, -1.0 + dpitch, 0.10)),
+                Some(emb_dir),
+                1.0 + step as f64 * 0.2,
+            );
+            if completed.is_some() {
+                break;
+            }
+        }
+        assert!(completed.is_some(), "360 sweep should complete enrollment");
+        assert!(enrollment.is_none());
+        assert_eq!(enrolled_faces.len(), 1);
+        assert!(
+            !enrolled_faces[0].extra_embeddings.is_empty(),
+            "side-angle centroids should be saved in extra_embeddings"
         );
     }
 }

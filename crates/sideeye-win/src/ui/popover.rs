@@ -124,9 +124,11 @@ pub struct UpdateUiState {
 pub struct PopoverActions {
     pub settings_changed: bool,
     pub multi_monitor_changed: bool,
+    pub window_clear_changed: bool,
     pub autostart_changed: bool,
     pub auth_toggled: Option<bool>,
     pub start_enrollment: bool,
+    pub finish_enrollment: bool,
     pub cancel_enrollment: bool,
     pub remove_face_id: Option<u64>,
     pub clear_all_faces: bool,
@@ -764,6 +766,7 @@ fn draw_popover_ui(
             settings.intruder_max_gaze_deg,
             output.face_count,
             auth_locked,
+            enrollment,
             cam_tex_id,
         );
         draw_yaw_gauge(
@@ -836,6 +839,15 @@ fn draw_popover_ui(
     if trigger_row(ui, "Multi-monitor", &mut settings.multi_monitor, None) {
         actions.settings_changed = true;
         actions.multi_monitor_changed = true;
+    }
+    if trigger_row(
+        ui,
+        "Keep SideEye window clear",
+        &mut settings.keep_window_clear,
+        Some("Keeps this window sharp and excluded from blur & screen capture while open."),
+    ) {
+        actions.settings_changed = true;
+        actions.window_clear_changed = true;
     }
     if trigger_row(
         ui,
@@ -1142,18 +1154,29 @@ fn draw_authorized_faces_panel(
             if enrollment.active {
                 let frac = (enrollment.collected as f32 / enrollment.target.max(1) as f32)
                     .clamp(0.0, 1.0);
+                let step_text = if enrollment.center_locked {
+                    format!(
+                        "{} ({}/{} angles)",
+                        enrollment.prompt, enrollment.collected, enrollment.target
+                    )
+                } else {
+                    format!(
+                        "{} ({}/{})",
+                        enrollment.prompt, enrollment.collected, enrollment.target
+                    )
+                };
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "Look at camera · {} ({}/{})",
-                            enrollment.label, enrollment.collected, enrollment.target
-                        ))
-                        .size(11.0)
-                        .color(Color32::WHITE),
+                        RichText::new(step_text)
+                            .size(11.0)
+                            .color(Color32::WHITE),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("Cancel").clicked() {
                             actions.cancel_enrollment = true;
+                        }
+                        if enrollment.can_finish_early && ui.small_button("Finish").clicked() {
+                            actions.finish_enrollment = true;
                         }
                     });
                 });
@@ -1343,6 +1366,7 @@ fn draw_camera_preview(
     intruder_max_gaze_deg: f64,
     face_count: usize,
     auth_locked: bool,
+    enrollment: &EnrollmentProgress,
     cam_tex_id: Option<egui::TextureId>,
 ) {
     let preview_w = ui.available_width().max(240.0);
@@ -1455,6 +1479,11 @@ fn draw_camera_preview(
             Color32::from_black_alpha(145),
         );
         p.galley(pill_pos + Vec2::new(7.0, 3.0), galley, Color32::WHITE);
+
+        if enrollment.active {
+            let time_secs = ui.ctx().input(|i| i.time);
+            draw_face_id_overlay(p, rect, enrollment, time_secs);
+        }
     } else {
         let galley = p.layout_no_wrap(
             "Camera off".to_string(),
@@ -1462,6 +1491,111 @@ fn draw_camera_preview(
             Color32::from_white_alpha(155),
         );
         p.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+    }
+}
+
+fn draw_face_id_overlay(
+    p: &egui::Painter,
+    rect: Rect,
+    enrollment: &EnrollmentProgress,
+    time_secs: f64,
+) {
+    let center = rect.center() - Vec2::new(0.0, 6.0);
+    let ring_r = (rect.height() * 0.33).max(46.0);
+    let pulse = 0.5 + 0.5 * (time_secs as f32 * 5.0).sin();
+
+    p.circle_stroke(
+        center,
+        ring_r + 14.0,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+    );
+
+    let sector_count = 16usize;
+    for s in 0..sector_count {
+        let angle = (s as f32) * std::f32::consts::TAU / (sector_count as f32);
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        let done = (enrollment.face_id_sectors & (1u16 << s)) != 0;
+        let is_target = enrollment.target_angle_rad.is_some_and(|t| {
+            let d = (angle - t).sin().atan2((angle - t).cos()).abs();
+            d < 0.36
+        });
+
+        let (inner_r, outer_r, stroke) = if done {
+            (
+                ring_r - 2.0,
+                ring_r + 11.0,
+                Stroke::new(3.4, Color32::from_rgb(52, 211, 128)),
+            )
+        } else if is_target {
+            let alpha = (145.0 + 100.0 * pulse) as u8;
+            (
+                ring_r - 1.0,
+                ring_r + 12.0,
+                Stroke::new(3.4, Color32::from_rgba_unmultiplied(70, 175, 255, alpha)),
+            )
+        } else {
+            (
+                ring_r,
+                ring_r + 8.0,
+                Stroke::new(2.0, Color32::from_rgba_unmultiplied(185, 190, 200, 110)),
+            )
+        };
+        p.line_segment([center + dir * inner_r, center + dir * outer_r], stroke);
+    }
+
+    if enrollment.center_locked {
+        if let Some(t_ang) = enrollment.target_angle_rad {
+            let td = Vec2::new(t_ang.cos(), t_ang.sin());
+            let tip = center + td * (ring_r + 22.0 + 2.5 * pulse);
+            let wing1 = tip - Vec2::new((t_ang + 0.55).cos(), (t_ang + 0.55).sin()) * 8.0;
+            let wing2 = tip - Vec2::new((t_ang - 0.55).cos(), (t_ang - 0.55).sin()) * 8.0;
+            let cue_color = Color32::from_rgba_unmultiplied(90, 190, 255, 230);
+            p.line_segment([wing1, tip], Stroke::new(2.4, cue_color));
+            p.line_segment([wing2, tip], Stroke::new(2.4, cue_color));
+        }
+
+        let ga = enrollment.pointer_angle_rad;
+        let gd = Vec2::new(ga.cos(), ga.sin());
+        let mag = enrollment.pointer_magnitude.clamp(0.24, 1.0);
+        let start = center + gd * 8.0;
+        let tip = center + gd * (14.0 + (ring_r - 18.0) * mag);
+        let ghost_color = Color32::from_rgba_unmultiplied(180, 255, 215, 195);
+        p.line_segment([start, tip], Stroke::new(3.0, ghost_color));
+        let gw1 = tip - Vec2::new((ga + 0.52).cos(), (ga + 0.52).sin()) * 9.0;
+        let gw2 = tip - Vec2::new((ga - 0.52).cos(), (ga - 0.52).sin()) * 9.0;
+        p.line_segment([gw1, tip], Stroke::new(3.0, ghost_color));
+        p.line_segment([gw2, tip], Stroke::new(3.0, ghost_color));
+        p.circle_filled(center, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160));
+    } else {
+        p.circle_stroke(
+            center,
+            18.0 + 3.0 * pulse,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(90, 190, 255, 200)),
+        );
+    }
+
+    if !enrollment.prompt.is_empty() {
+        let galley = p.layout_no_wrap(
+            enrollment.prompt.clone(),
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        let pill_w = galley.size().x + 16.0;
+        let pill_h = galley.size().y + 6.0;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(rect.center().x - pill_w * 0.5, rect.bottom() - pill_h - 6.0),
+            Vec2::new(pill_w, pill_h),
+        );
+        p.rect_filled(
+            pill_rect,
+            CornerRadius::same(10),
+            Color32::from_black_alpha(185),
+        );
+        p.galley(
+            pill_rect.left_top() + Vec2::new(8.0, 3.0),
+            galley,
+            Color32::WHITE,
+        );
     }
 }
 
@@ -2738,5 +2872,144 @@ mod tests {
     #[test]
     fn comfort_zone_range_allows_up_to_60_degrees() {
         assert_eq!(COMFORT_ZONE_RANGE, 5.0..=60.0);
+    }
+
+    #[test]
+    fn face_id_overlay_renders_sector_ticks_and_window_clear_toggle() {
+        let mut settings = Settings::default();
+        assert!(settings.keep_window_clear);
+        let output = ShieldOutput::CLEAR;
+        let mut enrolled = Vec::new();
+        let enroll = EnrollmentProgress {
+            active: true,
+            label: "Face 1".to_string(),
+            collected: 4,
+            target: 16,
+            face_id_sectors: 0x000F,
+            pointer_angle_rad: std::f32::consts::PI,
+            pointer_magnitude: 0.85,
+            target_angle_rad: Some(0.0),
+            prompt: "Turn slowly right".to_string(),
+            center_locked: true,
+            can_finish_early: true,
+        };
+        let update_ui = UpdateUiState::default();
+        let ctx = Context::default();
+        let mut switch_y = None;
+        let mut switch_x = None;
+        let mut found_prompt = false;
+        let mut found_finish = false;
+        let mut found_clear_label = false;
+
+        fn scan_text(
+            shape: &egui::epaint::Shape,
+            needle: &str,
+            out_pos: &mut Option<Pos2>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        *out_pos = Some(ts.pos);
+                    }
+                }
+                egui::epaint::Shape::Vec(vec) => {
+                    for s in vec {
+                        scan_text(s, needle, out_pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let full = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = draw_popover_ui(
+                        ui,
+                        &mut settings,
+                        &output,
+                        &[],
+                        &[],
+                        &mut enrolled,
+                        &enroll,
+                        None,
+                        &CameraStatus::Active,
+                        false,
+                        None,
+                        None,
+                        &mut None,
+                        &update_ui,
+                    );
+                });
+            },
+        );
+        for cs in &full.shapes {
+            let mut p = None;
+            scan_text(&cs.shape, "Turn slowly right", &mut p);
+            if p.is_some() {
+                found_prompt = true;
+            }
+            let mut fin = None;
+            scan_text(&cs.shape, "Finish", &mut fin);
+            if fin.is_some() {
+                found_finish = true;
+            }
+            let mut clr = None;
+            scan_text(&cs.shape, "Keep SideEye window clear", &mut clr);
+            if let Some(pos) = clr {
+                found_clear_label = true;
+                switch_y = Some(pos.y + 8.0);
+                switch_x = Some(330.0);
+            }
+        }
+        assert!(found_prompt, "Face ID prompt pill should render inside preview");
+        assert!(found_finish, "Finish early button should render during Face ID sweep");
+        assert!(found_clear_label, "Keep SideEye window clear toggle row missing");
+
+        let click = Pos2::new(switch_x.unwrap(), switch_y.unwrap());
+        let mut clicked_actions = PopoverActions::default();
+        for pressed in [true, false] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 1000.0))),
+                    events: vec![
+                        Event::PointerMoved(click),
+                        Event::PointerButton {
+                            pos: click,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        clicked_actions = draw_popover_ui(
+                            ui,
+                            &mut settings,
+                            &output,
+                            &[],
+                            &[],
+                            &mut enrolled,
+                            &enroll,
+                            None,
+                            &CameraStatus::Active,
+                            false,
+                            None,
+                            None,
+                            &mut None,
+                            &update_ui,
+                        );
+                    });
+                },
+            );
+        }
+        assert!(clicked_actions.window_clear_changed);
+        assert!(!settings.keep_window_clear);
     }
 }

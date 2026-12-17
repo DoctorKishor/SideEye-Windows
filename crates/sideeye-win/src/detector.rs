@@ -157,7 +157,7 @@ impl FaceDetector {
     }
 
     /// Detects faces and head poses, skipping `whenet.onnx` on the primary face when
-    /// `!look_away_enabled`, OR when `!away_active && !popover_open && !has_close_secondary`
+    /// `!look_away_enabled && !force_primary_pose`, OR when `!away_active && !popover_open && !has_close_secondary`
     /// and landmarks are squarely centered (`|horiz_ratio| < 0.18 && |vert_ratio| < 0.25`).
     #[allow(clippy::too_many_arguments)]
     pub fn detect_with_options(
@@ -170,6 +170,7 @@ impl FaceDetector {
         popover_open: bool,
         secondary_min_area: f64,
         check_secondary_gaze: bool,
+        force_primary_pose: bool,
     ) -> Result<Vec<DetectedFace>, String> {
         if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
             return Ok(Vec::new());
@@ -292,12 +293,13 @@ impl FaceDetector {
 
             let sample = if Some(idx) == primary_idx {
                 let (horiz_ratio, vert_ratio) = nose_offset_ratios(&det.kps);
-                let need_whenet = look_away_enabled
-                    && (away_active
-                        || popover_open
-                        || has_close_secondary
-                        || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
-                        || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO);
+                let need_whenet = force_primary_pose
+                    || (look_away_enabled
+                        && (away_active
+                            || popover_open
+                            || has_close_secondary
+                            || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
+                            || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO));
                 if need_whenet {
                     let (yaw, pitch, roll) = run_whenet_pose(
                         &mut self.whenet,
@@ -338,6 +340,17 @@ impl FaceDetector {
             });
         }
 
+        if let Some(pidx) = primary_idx {
+            let mut effective_yaw = detected[pidx].sample.yaw;
+            if effective_yaw == 0.0 && detected.len() > 1 {
+                let (horiz_ratio, _) = nose_offset_ratios(&self.scratch_kept[pidx].kps);
+                if horiz_ratio.abs() >= 0.40 {
+                    effective_yaw = 45.0;
+                }
+            }
+            filter_profile_split_faces(&mut detected, effective_yaw);
+        }
+
         Ok(detected)
     }
 
@@ -348,7 +361,17 @@ impl FaceDetector {
         height: u32,
         resting: bool,
     ) -> Result<Vec<DetectedFace>, String> {
-        self.detect_with_options(rgb, width, height, true, !resting, !resting, 0.018, true)
+        self.detect_with_options(
+            rgb,
+            width,
+            height,
+            true,
+            !resting,
+            !resting,
+            0.018,
+            true,
+            false,
+        )
     }
 }
 
@@ -842,6 +865,40 @@ pub fn is_plausible_face_px(x1: f32, y1: f32, x2: f32, y2: f32, kps: &[[f32; 2];
     true
 }
 
+/// Merges split cheek/jawline phantom detections into a steeply turned primary head (`|yaw| >= 35°`).
+pub(crate) fn filter_profile_split_faces(faces: &mut Vec<DetectedFace>, primary_yaw: f64) {
+    if faces.len() < 2 || primary_yaw.abs() < 35.0 {
+        return;
+    }
+    let Some(pidx) = faces
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.sample.area.total_cmp(&b.sample.area))
+        .map(|(i, _)| i)
+    else {
+        return;
+    };
+    let [px, py, pw, ph] = faces[pidx].box_norm;
+    let pcx = px + pw * 0.5;
+    let pcy = py + ph * 0.5;
+
+    let mut idx = 0usize;
+    faces.retain(|f| {
+        let keep = if idx == pidx {
+            true
+        } else {
+            let [fx, fy, fw, fh] = f.box_norm;
+            let fcx = fx + fw * 0.5;
+            let fcy = fy + fh * 0.5;
+            let max_w = pw.max(fw);
+            let max_h = ph.max(fh);
+            !((fcx - pcx).abs() < 0.78 * max_w && (fcy - pcy).abs() < 0.55 * max_h)
+        };
+        idx += 1;
+        keep
+    });
+}
+
 fn nms_into(boxes: &mut [RawDetection], iou_thresh: f32, kept: &mut Vec<RawDetection>) {
     boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
     kept.clear();
@@ -1294,5 +1351,33 @@ mod tests {
         };
         let kept_two = nms(vec![large_head, second_person], 0.3);
         assert_eq!(kept_two.len(), 2);
+    }
+
+    #[test]
+    fn filter_profile_split_faces_merges_partial_cheek_box_on_steep_turn() {
+        let kps = [[0.35, 0.30]; 5];
+        let primary = DetectedFace {
+            sample: FaceSample::new(48.0, 2.0, 0.30 * 0.42),
+            box_norm: [0.25, 0.20, 0.30, 0.42],
+            kps_norm: kps,
+        };
+        let phantom_cheek = DetectedFace {
+            sample: FaceSample::new(10.0, 0.0, 0.16 * 0.28),
+            box_norm: [0.46, 0.24, 0.16, 0.28],
+            kps_norm: kps,
+        };
+        let real_intruder = DetectedFace {
+            sample: FaceSample::new(0.0, 0.0, 0.18 * 0.24),
+            box_norm: [0.75, 0.20, 0.18, 0.24],
+            kps_norm: kps,
+        };
+
+        let mut split_only = vec![primary.clone(), phantom_cheek.clone()];
+        filter_profile_split_faces(&mut split_only, 48.0);
+        assert_eq!(split_only.len(), 1, "phantom cheek box must merge into steep-turn primary");
+
+        let mut with_real_intruder = vec![primary, phantom_cheek, real_intruder];
+        filter_profile_split_faces(&mut with_real_intruder, 48.0);
+        assert_eq!(with_real_intruder.len(), 2, "real distant secondary viewer must remain");
     }
 }

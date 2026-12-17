@@ -1385,6 +1385,7 @@ fn spawn_detector_worker(
                                 popover_visible.load(Ordering::Relaxed),
                                 min_area,
                                 check_intruder_auth.load(Ordering::Relaxed),
+                                is_enrolling,
                             )
                             .unwrap_or_default()
                         } else {

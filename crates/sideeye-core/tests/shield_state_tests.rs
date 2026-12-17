@@ -142,3 +142,16 @@ fn vertical_above_monitor_upward_look_blurs_below_edge_only() {
     assert!(main_max > 0.5, "expected bottom edge of Main monitor to blur first, got {main_max}");
     assert!(above_max < 0.004, "expected Above monitor being viewed to remain clear, got {above_max}");
 }
+
+#[test]
+fn realtime_attack_reaches_majority_within_35ms() {
+    let mut s = ShieldState::new();
+    s.set_target(1.0, ShieldReason::LookingAway, Some(SweepDirection::new(-1.0, 0.0)));
+    s.tick(1.0 / 60.0);
+    s.tick(1.0 / 60.0);
+    assert!(
+        s.hiddenness() >= 0.85,
+        "expected >= 0.85 coverage in 2 frames (~33ms), got {}",
+        s.hiddenness()
+    );
+}

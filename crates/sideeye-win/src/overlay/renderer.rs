@@ -271,8 +271,7 @@ impl OverlayRenderer {
                 .CreateBuffer(&cb_desc, None, Some(&mut cbuffer))
                 .map_err(|e| format!("CreateBuffer cbuffer: {e}"))?;
 
-            let half_w = (width / 2).max(1);
-            let half_h = (height / 2).max(1);
+            let (half_w, half_h) = blur_rt_size(width, height);
             let rt_a = create_rt_pair(device, half_w, half_h)?;
             let rt_b = create_rt_pair(device, half_w, half_h)?;
 
@@ -768,6 +767,21 @@ unsafe fn blob_slice(blob: &ID3DBlob) -> &[u8] {
     std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
 }
 
+pub(crate) fn blur_rt_size(width: u32, height: u32) -> (u32, u32) {
+    ((width / 4).max(1), (height / 4).max(1))
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blur_rt_size;
+
+    #[test]
+    fn blur_rt_size_uses_quarter_resolution() {
+        assert_eq!(blur_rt_size(1920, 1080), (480, 270));
+        assert_eq!(blur_rt_size(2, 2), (1, 1));
+    }
 }

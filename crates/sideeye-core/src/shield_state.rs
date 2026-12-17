@@ -29,9 +29,9 @@ impl Default for ShieldState {
 }
 
 impl ShieldState {
-    pub const ATTACK_TAU: f64 = 0.04;
-    pub const RELEASE_TAU: f64 = 0.07;
-    pub const TURN_TAU: f64 = 0.1;
+    pub const ATTACK_TAU: f64 = 0.015;
+    pub const RELEASE_TAU: f64 = 0.032;
+    pub const TURN_TAU: f64 = 0.045;
     pub const FRONT_WIDTH: f64 = 0.45;
     pub const FULL_TINT: f64 = 0.35;
 

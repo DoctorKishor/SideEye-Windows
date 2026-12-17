@@ -32,14 +32,14 @@ float4 ps_downsample(VSOut i) : SV_TARGET {
     return float4(src_tex.Sample(lin_samp, i.uv).rgb, 1.0);
 }
 
-// 13-tap Gaussian separable blur (sigma ~ 0.35 * radius in half-res space).
+// 13-tap Gaussian separable blur (quarter-res stage).
 static const float WEIGHTS[7] = {
     0.19648255, 0.17571363, 0.12098536, 0.06475880, 0.02699548, 0.00876415, 0.00221592
 };
 
 float4 ps_blur(VSOut i) : SV_TARGET {
-    // Half-res step scaled smoothly across blur_radius (up to 90 px).
-    float step_scale = max(blur_radius * 0.125, 0.0);
+    // Quarter-res step scaled cleanly across blur_radius (up to 90 px).
+    float step_scale = max(blur_radius * 0.0625, 0.0);
     float2 step_uv = dir * texel_size * step_scale;
 
     float3 sum = src_tex.Sample(lin_samp, i.uv).rgb * WEIGHTS[0];

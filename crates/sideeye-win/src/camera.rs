@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,12 +20,16 @@ use windows::Win32::System::Com::{
 
 pub const TARGET_WIDTH: u32 = 640;
 pub const TARGET_HEIGHT: u32 = 480;
-/// 30 fps when turning, shield active, close secondary face present, or popover open.
-pub const FAST_INTERVAL_SECS: f64 = 0.033;
-/// 8 fps resting cadence when centered with look-away tracking enabled.
-pub const RESTING_INTERVAL_SECS: f64 = 0.125;
-/// 4 fps passive cadence when look-away tracking is off and screen is idle.
+/// ~45 fps when turning, shield active, close secondary face present, or popover open on AC power.
+pub const FAST_INTERVAL_SECS: f64 = 0.022;
+/// 15 fps resting cadence when centered with look-away tracking enabled on AC power.
+pub const RESTING_INTERVAL_SECS: f64 = 0.066;
+/// 4 fps passive cadence when look-away tracking is off and screen is idle on AC power.
 pub const PASSIVE_INTERVAL_SECS: f64 = 0.250;
+/// Battery-saver cadences when running unplugged on laptop battery.
+pub const BATTERY_FAST_INTERVAL_SECS: f64 = 0.066;
+pub const BATTERY_RESTING_INTERVAL_SECS: f64 = 0.180;
+pub const BATTERY_PASSIVE_INTERVAL_SECS: f64 = 0.320;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -66,19 +70,34 @@ pub enum CameraEvent {
     Frame(CameraFrame),
 }
 
-pub fn min_frame_interval(cadence: CameraCadence) -> f64 {
-    match cadence {
-        CameraCadence::Fast => FAST_INTERVAL_SECS,
-        CameraCadence::Resting => RESTING_INTERVAL_SECS,
-        CameraCadence::Passive => PASSIVE_INTERVAL_SECS,
+pub fn min_frame_interval_for_power(cadence: CameraCadence, battery_saver: bool) -> f64 {
+    if battery_saver {
+        match cadence {
+            CameraCadence::Fast => BATTERY_FAST_INTERVAL_SECS,
+            CameraCadence::Resting => BATTERY_RESTING_INTERVAL_SECS,
+            CameraCadence::Passive => BATTERY_PASSIVE_INTERVAL_SECS,
+        }
+    } else {
+        match cadence {
+            CameraCadence::Fast => FAST_INTERVAL_SECS,
+            CameraCadence::Resting => RESTING_INTERVAL_SECS,
+            CameraCadence::Passive => PASSIVE_INTERVAL_SECS,
+        }
     }
+}
+
+pub fn min_frame_interval(cadence: CameraCadence) -> f64 {
+    min_frame_interval_for_power(cadence, false)
 }
 
 pub struct CameraCapture {
     cadence: Arc<AtomicU8>,
+    battery_saver: Arc<AtomicBool>,
+    subsample_half: Arc<AtomicBool>,
     stop_flag: Option<Arc<AtomicBool>>,
     thread: Option<JoinHandle<()>>,
     tx: SyncSender<CameraEvent>,
+    buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     start_instant: Instant,
 }
 
@@ -89,9 +108,12 @@ impl CameraCapture {
         (
             Self {
                 cadence: Arc::new(AtomicU8::new(CameraCadence::Fast as u8)),
+                battery_saver: Arc::new(AtomicBool::new(false)),
+                subsample_half: Arc::new(AtomicBool::new(false)),
                 stop_flag: None,
                 thread: None,
                 tx,
+                buffer_pool: Arc::new(Mutex::new(Vec::with_capacity(3))),
                 start_instant,
             },
             rx,
@@ -100,6 +122,18 @@ impl CameraCapture {
 
     pub fn set_cadence(&self, cadence: CameraCadence) {
         self.cadence.store(cadence as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_battery_saver(&self, enabled: bool) {
+        self.battery_saver.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_subsample_half(&self, enabled: bool) {
+        self.subsample_half.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn buffer_pool(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        Arc::clone(&self.buffer_pool)
     }
 
     pub fn cadence_flag(&self) -> Arc<AtomicU8> {
@@ -117,13 +151,24 @@ impl CameraCapture {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let cadence_clone = Arc::clone(&self.cadence);
+        let battery_clone = Arc::clone(&self.battery_saver);
+        let half_clone = Arc::clone(&self.subsample_half);
         let tx = self.tx.clone();
+        let pool_clone = Arc::clone(&self.buffer_pool);
         let start_instant = self.start_instant;
 
         let handle = thread::Builder::new()
             .name("sideeye-camera".to_string())
             .spawn(move || {
-                capture_loop(stop_clone, cadence_clone, tx, start_instant);
+                capture_loop(
+                    stop_clone,
+                    cadence_clone,
+                    battery_clone,
+                    half_clone,
+                    tx,
+                    pool_clone,
+                    start_instant,
+                );
             })
             .ok();
 
@@ -175,7 +220,10 @@ fn unpack_u32_pair(val: u64) -> (u32, u32) {
 fn capture_loop(
     stop_flag: Arc<AtomicBool>,
     cadence: Arc<AtomicU8>,
+    battery_saver: Arc<AtomicBool>,
+    subsample_half: Arc<AtomicBool>,
     tx: SyncSender<CameraEvent>,
+    buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     start_instant: Instant,
 ) {
     unsafe {
@@ -191,7 +239,15 @@ fn capture_loop(
             return;
         }
 
-        let result = run_reader_session(&stop_flag, &cadence, &tx, start_instant);
+        let result = run_reader_session(
+            &stop_flag,
+            &cadence,
+            &battery_saver,
+            &subsample_half,
+            &tx,
+            &buffer_pool,
+            start_instant,
+        );
         if let Err(msg) = result {
             let _ = tx.try_send(CameraEvent::Status(CameraStatus::Unavailable(msg)));
         }
@@ -206,7 +262,10 @@ fn capture_loop(
 unsafe fn run_reader_session(
     stop_flag: &AtomicBool,
     cadence: &AtomicU8,
+    battery_saver: &AtomicBool,
+    subsample_half: &AtomicBool,
     tx: &SyncSender<CameraEvent>,
+    buffer_pool: &Mutex<Vec<Vec<u8>>>,
     start_instant: Instant,
 ) -> Result<(), String> {
     let mut attrs = None;
@@ -278,20 +337,38 @@ unsafe fn run_reader_session(
         };
 
         let now = start_instant.elapsed().as_secs_f64();
-        let interval = min_frame_interval(CameraCadence::from_u8(cadence.load(Ordering::Relaxed)));
+        let interval = min_frame_interval_for_power(
+            CameraCadence::from_u8(cadence.load(Ordering::Relaxed)),
+            battery_saver.load(Ordering::Relaxed),
+        );
         if last_analysed >= 0.0 && (now - last_analysed) < interval {
+            let rem = interval - (now - last_analysed);
+            if rem > 0.015 && interval >= 0.08 {
+                thread::sleep(Duration::from_secs_f64((rem * 0.45).min(0.045)));
+            }
             continue;
         }
         last_analysed = now;
 
+        let half_res = subsample_half.load(Ordering::Relaxed);
+        let mut rgb = buffer_pool
+            .try_lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_default();
         if let Ok(buffer) = sample.ConvertToContiguousBuffer() {
-            if let Some(rgb) = extract_rgb(&buffer, width, height, pix_fmt) {
-                let _ = tx.try_send(CameraEvent::Frame(CameraFrame {
-                    rgb,
-                    width,
-                    height,
-                    time_secs: now,
-                }));
+            if let Some((out_w, out_h)) = extract_rgb_into(&buffer, width, height, pix_fmt, half_res, &mut rgb) {
+                if tx
+                    .try_send(CameraEvent::Frame(CameraFrame {
+                        rgb,
+                        width: out_w,
+                        height: out_h,
+                        time_secs: now,
+                    }))
+                    .is_err()
+                {
+                    // Dropped due to backpressure; buffer automatically dropped cleanly.
+                }
             }
         }
     }
@@ -367,38 +444,69 @@ unsafe fn configure_reader_format(reader: &IMFSourceReader) -> Result<(u32, u32,
     Ok((w.max(1), h.max(1), fmt))
 }
 
-unsafe fn extract_rgb(
+unsafe fn extract_rgb_into(
     buffer: &IMFMediaBuffer,
     width: u32,
     height: u32,
     fmt: PixelFormat,
-) -> Option<Vec<u8>> {
+    half_res: bool,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut current_len = 0u32;
     if buffer.Lock(&mut ptr, None, Some(&mut current_len)).is_err() || ptr.is_null() {
         return None;
     }
     let slice = std::slice::from_raw_parts(ptr, current_len as usize);
-    let rgb = match fmt {
-        PixelFormat::Rgb32 => bgra_to_rgb(slice, width as usize, height as usize),
-        PixelFormat::Yuy2 => yuy2_to_rgb(slice, width as usize, height as usize),
-        PixelFormat::Nv12 => nv12_to_rgb(slice, width as usize, height as usize),
+    let dims = match fmt {
+        PixelFormat::Rgb32 => bgra_to_rgb_into(slice, width as usize, height as usize, half_res, out),
+        PixelFormat::Yuy2 => yuy2_to_rgb_into(slice, width as usize, height as usize, half_res, out),
+        PixelFormat::Nv12 => nv12_to_rgb_into(slice, width as usize, height as usize, half_res, out),
     };
     let _ = buffer.Unlock();
-    rgb
+    dims
 }
 
-pub fn bgra_to_rgb(bgra: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+pub fn bgra_to_rgb_into(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    half_res: bool,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let pixels = width.checked_mul(height)?;
     if bgra.len() < pixels * 4 {
         return None;
     }
-    let mut out = vec![0u8; pixels * 3];
+    if half_res && width >= 2 && height >= 2 {
+        let out_w = width / 2;
+        let out_h = height / 2;
+        out.resize(out_w * out_h * 3, 0);
+        for r in 0..out_h {
+            let src_row = (r * 2) * width;
+            let dst_row = r * out_w;
+            for c in 0..out_w {
+                let s = (src_row + c * 2) * 4;
+                let d = (dst_row + c) * 3;
+                out[d] = bgra[s + 2];
+                out[d + 1] = bgra[s + 1];
+                out[d + 2] = bgra[s];
+            }
+        }
+        return Some((out_w as u32, out_h as u32));
+    }
+    out.resize(pixels * 3, 0);
     for (src, dst) in bgra[..pixels * 4].chunks_exact(4).zip(out.chunks_exact_mut(3)) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
     }
+    Some((width as u32, height as u32))
+}
+
+pub fn bgra_to_rgb(bgra: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    bgra_to_rgb_into(bgra, width, height, false, &mut out)?;
     Some(out)
 }
 
@@ -416,12 +524,34 @@ fn yuv_to_rgb_pixel(y: i32, u: i32, v: i32) -> [u8; 3] {
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
 
-pub fn yuy2_to_rgb(yuy2: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+pub fn yuy2_to_rgb_into(
+    yuy2: &[u8],
+    width: usize,
+    height: usize,
+    half_res: bool,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let pixels = width.checked_mul(height)?;
     if yuy2.len() < pixels * 2 || width % 2 != 0 {
         return None;
     }
-    let mut out = vec![0u8; pixels * 3];
+    if half_res && width >= 2 && height >= 2 {
+        let out_w = width / 2;
+        let out_h = height / 2;
+        out.resize(out_w * out_h * 3, 0);
+        for r in 0..out_h {
+            let src_row = (r * 2) * width * 2;
+            let dst_row = r * out_w * 3;
+            for c in 0..out_w {
+                let s = src_row + c * 4;
+                let p = yuv_to_rgb_pixel(yuy2[s] as i32, yuy2[s + 1] as i32, yuy2[s + 3] as i32);
+                let d = dst_row + c * 3;
+                out[d..d + 3].copy_from_slice(&p);
+            }
+        }
+        return Some((out_w as u32, out_h as u32));
+    }
+    out.resize(pixels * 3, 0);
     for (src, dst) in yuy2[..pixels * 2]
         .chunks_exact(4)
         .zip(out.chunks_exact_mut(6))
@@ -435,10 +565,22 @@ pub fn yuy2_to_rgb(yuy2: &[u8], width: usize, height: usize) -> Option<Vec<u8>> 
         dst[0..3].copy_from_slice(&p0);
         dst[3..6].copy_from_slice(&p1);
     }
+    Some((width as u32, height as u32))
+}
+
+pub fn yuy2_to_rgb(yuy2: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    yuy2_to_rgb_into(yuy2, width, height, false, &mut out)?;
     Some(out)
 }
 
-pub fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+pub fn nv12_to_rgb_into(
+    nv12: &[u8],
+    width: usize,
+    height: usize,
+    half_res: bool,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let y_size = width.checked_mul(height)?;
     let uv_size = y_size / 2;
     if nv12.len() < y_size + uv_size {
@@ -446,7 +588,29 @@ pub fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Option<Vec<u8>> 
     }
     let y_plane = &nv12[..y_size];
     let uv_plane = &nv12[y_size..y_size + uv_size];
-    let mut out = vec![0u8; y_size * 3];
+    if half_res && width >= 2 && height >= 2 {
+        let out_w = width / 2;
+        let out_h = height / 2;
+        out.resize(out_w * out_h * 3, 0);
+        for r in 0..out_h {
+            let sr = r * 2;
+            let uv_row = r * width;
+            for c in 0..out_w {
+                let sc = c * 2;
+                let y = y_plane[sr * width + sc] as i32;
+                let uv_idx = uv_row + (sc & !1);
+                let rgb = yuv_to_rgb_pixel(
+                    y,
+                    uv_plane[uv_idx] as i32,
+                    uv_plane[uv_idx + 1] as i32,
+                );
+                let d = (r * out_w + c) * 3;
+                out[d..d + 3].copy_from_slice(&rgb);
+            }
+        }
+        return Some((out_w as u32, out_h as u32));
+    }
+    out.resize(y_size * 3, 0);
     for r in 0..height {
         let uv_row = (r / 2) * width;
         for c in 0..width {
@@ -459,6 +623,12 @@ pub fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Option<Vec<u8>> 
             out[dst..dst + 3].copy_from_slice(&rgb);
         }
     }
+    Some((width as u32, height as u32))
+}
+
+pub fn nv12_to_rgb(nv12: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    nv12_to_rgb_into(nv12, width, height, false, &mut out)?;
     Some(out)
 }
 
@@ -468,8 +638,8 @@ mod tests {
 
     #[test]
     fn adaptive_frame_intervals_match_reference() {
-        assert_eq!(min_frame_interval(CameraCadence::Fast), 0.033);
-        assert_eq!(min_frame_interval(CameraCadence::Resting), 0.125);
+        assert_eq!(min_frame_interval(CameraCadence::Fast), 0.022);
+        assert_eq!(min_frame_interval(CameraCadence::Resting), 0.066);
         assert_eq!(min_frame_interval(CameraCadence::Passive), 0.250);
     }
 
@@ -489,5 +659,31 @@ mod tests {
         let nv12 = vec![128u8; 4 * 2 * 3 / 2];
         let rgb2 = nv12_to_rgb(&nv12, 4, 2).unwrap();
         assert_eq!(rgb2.len(), 4 * 2 * 3);
+    }
+
+    #[test]
+    fn power_aware_intervals_and_half_res_rgb() {
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Fast, false), 0.022);
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Resting, false), 0.066);
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Passive, false), 0.250);
+
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Fast, true), 0.066);
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Resting, true), 0.180);
+        assert_eq!(min_frame_interval_for_power(CameraCadence::Passive, true), 0.320);
+
+        // Zero-alloc 2x2 subsampling 4x4 BGRA -> 2x2 RGB reusing capacity.
+        let mut bgra = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                let v = y * 10 + x;
+                bgra.extend_from_slice(&[v, v + 1, v + 2, 255]);
+            }
+        }
+        let mut buf = Vec::with_capacity(64);
+        let ptr_before = buf.as_ptr();
+        let (out_w, out_h) = bgra_to_rgb_into(&bgra, 4, 4, true, &mut buf).unwrap();
+        assert_eq!((out_w, out_h), (2, 2));
+        assert_eq!(buf.len(), 2 * 2 * 3);
+        assert_eq!(buf.as_ptr(), ptr_before, "buffer capacity must be reused");
     }
 }

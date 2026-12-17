@@ -66,7 +66,7 @@ pub struct FaceDetector {
     _env: Environment,
     yunet: Session,
     whenet: Session,
-    embedder: Session,
+    embedder: Option<Session>,
     yunet_tensor: Array4<f32>,
     whenet_tensor: Array4<f32>,
     embed_tensor: Array4<f32>,
@@ -104,19 +104,33 @@ impl FaceDetector {
 
         let yunet = Self::build_cpu_session(&env, YUNET_ONNX)?;
         let whenet = Self::build_cpu_session(&env, WHENET_ONNX)?;
-        let embedder = Self::build_cpu_session(&env, MOBILEFACENET_ONNX)?;
 
         Ok(Self {
             _env: env,
             yunet,
             whenet,
-            embedder,
+            embedder: None,
             yunet_tensor: Array4::<f32>::zeros((1, 3, YUNET_INPUT_SIZE.1, YUNET_INPUT_SIZE.0)),
             whenet_tensor: Array4::<f32>::zeros((1, 3, WHENET_SIZE, WHENET_SIZE)),
             embed_tensor: Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE)),
             scratch_raw: Vec::with_capacity(64),
             scratch_kept: Vec::with_capacity(16),
         })
+    }
+
+    pub fn has_embedder_loaded(&self) -> bool {
+        self.embedder.is_some()
+    }
+
+    pub fn unload_embedder(&mut self) {
+        self.embedder = None;
+    }
+
+    fn ensure_embedder(&mut self) -> Result<&mut Session, String> {
+        if self.embedder.is_none() {
+            self.embedder = Some(Self::build_cpu_session(&self._env, MOBILEFACENET_ONNX)?);
+        }
+        Ok(self.embedder.as_mut().expect("embedder initialized"))
     }
 
     /// Aligns a face to 112x112 using its 5 normalized keypoints and returns an L2-normalized embedding.
@@ -137,12 +151,18 @@ impl FaceDetector {
             kps_norm,
             &mut self.embed_tensor,
         );
-        let input_ref1 = TensorRef::from_array_view(&self.embed_tensor)
+        let embed_tensor_ref = &self.embed_tensor;
+        let embedder = if let Some(ref mut s) = self.embedder {
+            s
+        } else {
+            self.embedder = Some(Self::build_cpu_session(&self._env, MOBILEFACENET_ONNX)?);
+            self.embedder.as_mut().unwrap()
+        };
+        let input_ref1 = TensorRef::from_array_view(embed_tensor_ref)
             .map_err(|e| format!("mobilefacenet TensorRef error: {e}"))?;
-        let input_ref2 = TensorRef::from_array_view(&self.embed_tensor)
+        let input_ref2 = TensorRef::from_array_view(embed_tensor_ref)
             .map_err(|e| format!("mobilefacenet TensorRef2 error: {e}"))?;
-        let outputs = self
-            .embedder
+        let outputs = embedder
             .run(ort::inputs!["img1" => input_ref1, "img2" => input_ref2])
             .map_err(|e| format!("mobilefacenet inference failed: {e}"))?;
         let (_, data) = outputs[0]
@@ -171,6 +191,7 @@ impl FaceDetector {
         secondary_min_area: f64,
         check_secondary_gaze: bool,
         force_primary_pose: bool,
+        battery_saver: bool,
     ) -> Result<Vec<DetectedFace>, String> {
         if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
             return Ok(Vec::new());
@@ -293,12 +314,17 @@ impl FaceDetector {
 
             let sample = if Some(idx) == primary_idx {
                 let (horiz_ratio, vert_ratio) = nose_offset_ratios(&det.kps);
+                let horiz_thresh = if battery_saver {
+                    0.22
+                } else {
+                    PRIMARY_NOSE_OFFSET_SKIP_RATIO
+                };
                 let need_whenet = force_primary_pose
                     || (look_away_enabled
                         && (away_active
                             || popover_open
                             || has_close_secondary
-                            || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
+                            || horiz_ratio.abs() >= horiz_thresh
                             || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO));
                 if need_whenet {
                     let (yaw, pitch, roll) = run_whenet_pose(
@@ -370,6 +396,7 @@ impl FaceDetector {
             !resting,
             0.018,
             true,
+            false,
             false,
         )
     }
@@ -1143,11 +1170,14 @@ mod tests {
     #[test]
     fn mobilefacenet_loads_and_outputs_l2_normalized_embedding() {
         let mut detector = FaceDetector::new().expect("models should load");
-        for (i, inp) in detector.embedder.inputs().iter().enumerate() {
-            println!("Embedder input[{i}]: {} {:?}", inp.name(), inp.dtype());
-        }
-        for (i, out) in detector.embedder.outputs().iter().enumerate() {
-            println!("Embedder output[{i}]: {} {:?}", out.name(), out.dtype());
+        {
+            let embedder = detector.ensure_embedder().expect("embedder should load");
+            for (i, inp) in embedder.inputs().iter().enumerate() {
+                println!("Embedder input[{i}]: {} {:?}", inp.name(), inp.dtype());
+            }
+            for (i, out) in embedder.outputs().iter().enumerate() {
+                println!("Embedder output[{i}]: {} {:?}", out.name(), out.dtype());
+            }
         }
         let frame = vec![160u8; 640 * 480 * 3];
         let kps = [
@@ -1379,5 +1409,26 @@ mod tests {
         let mut with_real_intruder = vec![primary, phantom_cheek, real_intruder];
         filter_profile_split_faces(&mut with_real_intruder, 48.0);
         assert_eq!(with_real_intruder.len(), 2, "real distant secondary viewer must remain");
+    }
+
+    #[test]
+    fn lazy_embedder_unloads_and_reloads_on_demand() {
+        let mut det = FaceDetector::new().expect("YuNet and WHENet should load");
+        assert!(
+            !det.has_embedder_loaded(),
+            "MobileFaceNet must stay unloaded until auth or enrollment needs it"
+        );
+        let frame = vec![128u8; 640 * 480 * 3];
+        let kps = [
+            [0.42f32, 0.38],
+            [0.58, 0.38],
+            [0.50, 0.50],
+            [0.44, 0.62],
+            [0.56, 0.62],
+        ];
+        let _ = det.embed_face(&frame, 640, 480, &kps).expect("embed loads lazily");
+        assert!(det.has_embedder_loaded());
+        det.unload_embedder();
+        assert!(!det.has_embedder_loaded());
     }
 }

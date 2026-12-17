@@ -1676,6 +1676,7 @@ fn spawn_detector_worker(
                                 min_area,
                                 check_intruder_auth.load(Ordering::Relaxed),
                                 is_enrolling,
+                                false,
                             )
                             .unwrap_or_default()
                         } else {

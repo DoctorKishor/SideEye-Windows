@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sideeye_core::{HeadPose, ShieldConfig};
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -97,6 +98,22 @@ pub fn vk_key_label(vk: u32) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerProfile {
+    AcRealtime,
+    BatterySaver,
+}
+
+pub fn detect_power_profile() -> PowerProfile {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut status).is_ok() && status.ACLineStatus == 0 {
+            return PowerProfile::BatterySaver;
+        }
+    }
+    PowerProfile::AcRealtime
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedCenter {
     pub yaw: f64,
@@ -140,6 +157,8 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Keep SideEye settings window unblurred and excluded from blur capture while open.
     pub keep_window_clear: bool,
+    /// Automatically switch to lower CPU/camera cadences when running unplugged on battery.
+    pub auto_battery_saver: bool,
     /// Silently check GitHub Releases for newer versions when SideEye opens.
     pub auto_check_updates: bool,
     /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
@@ -174,6 +193,7 @@ impl Default for Settings {
             multi_monitor: true,
             start_with_windows: false,
             keep_window_clear: true,
+            auto_battery_saver: true,
             auto_check_updates: true,
             authorized_faces_only: false,
             face_similarity_threshold: 0.42,
@@ -307,6 +327,10 @@ impl Settings {
     }
 
     pub fn engine_config(&self) -> ShieldConfig {
+        self.engine_config_for_power(PowerProfile::AcRealtime)
+    }
+
+    pub fn engine_config_for_power(&self, power: PowerProfile) -> ShieldConfig {
         let mut cfg = ShieldConfig::default();
         cfg.look_away_enabled = self.look_away_enabled;
         cfg.absent_enabled = self.absent_enabled;
@@ -317,6 +341,16 @@ impl Settings {
         cfg.directional_enabled = self.directional_blur;
         cfg.comfort_zone = self.comfort_zone;
         cfg.full_angle = self.comfort_zone + self.fade_distance;
+        match power {
+            PowerProfile::AcRealtime => {
+                cfg.smoothing_min_cutoff = 2.6;
+                cfg.smoothing_beta = 0.20;
+            }
+            PowerProfile::BatterySaver => {
+                cfg.smoothing_min_cutoff = 1.8;
+                cfg.smoothing_beta = 0.08;
+            }
+        }
         cfg
     }
 
@@ -544,5 +578,19 @@ mod tests {
 
         s.enabled = false;
         assert!(!s.needs_camera(true));
+    }
+
+    #[test]
+    fn battery_saver_and_ac_realtime_tune_engine_configs() {
+        let s = Settings::default();
+        assert!(s.auto_battery_saver);
+
+        let ac = s.engine_config_for_power(PowerProfile::AcRealtime);
+        assert_eq!(ac.smoothing_min_cutoff, 2.6);
+        assert_eq!(ac.smoothing_beta, 0.20);
+
+        let bat = s.engine_config_for_power(PowerProfile::BatterySaver);
+        assert_eq!(bat.smoothing_min_cutoff, 1.8);
+        assert_eq!(bat.smoothing_beta, 0.08);
     }
 }

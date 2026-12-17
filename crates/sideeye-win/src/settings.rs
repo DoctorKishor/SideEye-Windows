@@ -316,6 +316,17 @@ impl Settings {
     pub fn set_saved_head_pose(&mut self, pose: Option<HeadPose>) {
         self.saved_center = pose.map(Into::into);
     }
+
+    /// Returns true when camera capture should remain active: either a detection trigger
+    /// is enabled or the settings window is visible for live camera preview.
+    pub fn needs_camera(&self, popover_visible: bool) -> bool {
+        self.enabled
+            && (popover_visible
+                || self.look_away_enabled
+                || self.absent_enabled
+                || self.intruder_enabled
+                || self.authorized_faces_only)
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -492,5 +503,19 @@ mod tests {
         assert_eq!(loaded.engine_config().full_angle, 45.0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_camera_stops_when_all_triggers_off_and_popover_closed() {
+        let mut s = Settings::default();
+        s.look_away_enabled = false;
+        s.absent_enabled = false;
+        s.intruder_enabled = false;
+        s.authorized_faces_only = false;
+        assert!(!s.needs_camera(false));
+        assert!(s.needs_camera(true));
+
+        s.enabled = false;
+        assert!(!s.needs_camera(true));
     }
 }

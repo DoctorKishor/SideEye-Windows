@@ -573,3 +573,22 @@ fn clear_intruder_hold_drops_active_hold_immediately() {
     assert_eq!(cleared.level, 0.0);
     assert_eq!(cleared.reason, ShieldReason::None);
 }
+
+#[test]
+fn disabled_look_away_skips_calibration_and_returns_not_calibrating() {
+    let mut cfg = ShieldConfig::default();
+    cfg.look_away_enabled = false;
+    let mut e = ShieldEngine::new(cfg, None);
+    let mut t = 0.0;
+    let out = run(&mut e, &mut t, &[me(2.0, 0.0)], 1.5);
+    assert!(
+        !out.calibrating,
+        "engine must not report calibrating when look_away_enabled is false"
+    );
+    assert!(
+        e.center.is_none(),
+        "engine should skip calibration work when look_away_enabled is false"
+    );
+    assert_eq!(out.level, 0.0);
+    assert_eq!(out.reason, ShieldReason::None);
+}

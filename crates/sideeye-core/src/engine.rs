@@ -134,7 +134,9 @@ impl ShieldEngine {
             yaw_offset: offsets.map(|o| o.0),
             pitch_offset: offsets.map(|o| o.1),
             face_count: faces.len(),
-            calibrating: self.center.is_none() && !faces.is_empty(),
+            calibrating: self.config.look_away_enabled
+                && self.center.is_none()
+                && !faces.is_empty(),
             sweep_toward: if sweeps { self.away_sweep } else { None },
         }
     }
@@ -177,6 +179,13 @@ impl ShieldEngine {
             ),
         );
         self.smoothed = Some(pose);
+
+        if !self.config.look_away_enabled {
+            self.away_level = 0.0;
+            self.away_active = false;
+            self.away_sweep = None;
+            return None;
+        }
 
         if self.center.is_none() {
             self.calibrate(pose, time);

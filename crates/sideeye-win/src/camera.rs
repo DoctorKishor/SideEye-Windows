@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -22,8 +22,28 @@ pub const TARGET_WIDTH: u32 = 640;
 pub const TARGET_HEIGHT: u32 = 480;
 /// 30 fps when turning, shield active, close secondary face present, or popover open.
 pub const FAST_INTERVAL_SECS: f64 = 0.033;
-/// 8 fps resting cadence when centered and popover is closed.
+/// 8 fps resting cadence when centered with look-away tracking enabled.
 pub const RESTING_INTERVAL_SECS: f64 = 0.125;
+/// 4 fps passive cadence when look-away tracking is off and screen is idle.
+pub const PASSIVE_INTERVAL_SECS: f64 = 0.250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraCadence {
+    Passive = 0,
+    Resting = 1,
+    Fast = 2,
+}
+
+impl CameraCadence {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Passive,
+            1 => Self::Resting,
+            _ => Self::Fast,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CameraStatus {
@@ -46,16 +66,16 @@ pub enum CameraEvent {
     Frame(CameraFrame),
 }
 
-pub fn min_frame_interval(fast_tracking: bool) -> f64 {
-    if fast_tracking {
-        FAST_INTERVAL_SECS
-    } else {
-        RESTING_INTERVAL_SECS
+pub fn min_frame_interval(cadence: CameraCadence) -> f64 {
+    match cadence {
+        CameraCadence::Fast => FAST_INTERVAL_SECS,
+        CameraCadence::Resting => RESTING_INTERVAL_SECS,
+        CameraCadence::Passive => PASSIVE_INTERVAL_SECS,
     }
 }
 
 pub struct CameraCapture {
-    fast_tracking: Arc<AtomicBool>,
+    cadence: Arc<AtomicU8>,
     stop_flag: Option<Arc<AtomicBool>>,
     thread: Option<JoinHandle<()>>,
     tx: SyncSender<CameraEvent>,
@@ -68,7 +88,7 @@ impl CameraCapture {
         let (tx, rx) = mpsc::sync_channel(2);
         (
             Self {
-                fast_tracking: Arc::new(AtomicBool::new(true)),
+                cadence: Arc::new(AtomicU8::new(CameraCadence::Fast as u8)),
                 stop_flag: None,
                 thread: None,
                 tx,
@@ -78,12 +98,12 @@ impl CameraCapture {
         )
     }
 
-    pub fn set_fast_tracking(&self, fast: bool) {
-        self.fast_tracking.store(fast, Ordering::Relaxed);
+    pub fn set_cadence(&self, cadence: CameraCadence) {
+        self.cadence.store(cadence as u8, Ordering::Relaxed);
     }
 
-    pub fn fast_tracking_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.fast_tracking)
+    pub fn cadence_flag(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.cadence)
     }
 
     pub fn is_running(&self) -> bool {
@@ -96,14 +116,14 @@ impl CameraCapture {
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
-        let fast_clone = Arc::clone(&self.fast_tracking);
+        let cadence_clone = Arc::clone(&self.cadence);
         let tx = self.tx.clone();
         let start_instant = self.start_instant;
 
         let handle = thread::Builder::new()
             .name("sideeye-camera".to_string())
             .spawn(move || {
-                capture_loop(stop_clone, fast_clone, tx, start_instant);
+                capture_loop(stop_clone, cadence_clone, tx, start_instant);
             })
             .ok();
 
@@ -154,7 +174,7 @@ fn unpack_u32_pair(val: u64) -> (u32, u32) {
 
 fn capture_loop(
     stop_flag: Arc<AtomicBool>,
-    fast_tracking: Arc<AtomicBool>,
+    cadence: Arc<AtomicU8>,
     tx: SyncSender<CameraEvent>,
     start_instant: Instant,
 ) {
@@ -171,7 +191,7 @@ fn capture_loop(
             return;
         }
 
-        let result = run_reader_session(&stop_flag, &fast_tracking, &tx, start_instant);
+        let result = run_reader_session(&stop_flag, &cadence, &tx, start_instant);
         if let Err(msg) = result {
             let _ = tx.try_send(CameraEvent::Status(CameraStatus::Unavailable(msg)));
         }
@@ -185,7 +205,7 @@ fn capture_loop(
 
 unsafe fn run_reader_session(
     stop_flag: &AtomicBool,
-    fast_tracking: &AtomicBool,
+    cadence: &AtomicU8,
     tx: &SyncSender<CameraEvent>,
     start_instant: Instant,
 ) -> Result<(), String> {
@@ -258,7 +278,7 @@ unsafe fn run_reader_session(
         };
 
         let now = start_instant.elapsed().as_secs_f64();
-        let interval = min_frame_interval(fast_tracking.load(Ordering::Relaxed));
+        let interval = min_frame_interval(CameraCadence::from_u8(cadence.load(Ordering::Relaxed)));
         if last_analysed >= 0.0 && (now - last_analysed) < interval {
             continue;
         }
@@ -448,8 +468,9 @@ mod tests {
 
     #[test]
     fn adaptive_frame_intervals_match_reference() {
-        assert_eq!(min_frame_interval(true), 0.033);
-        assert_eq!(min_frame_interval(false), 0.125);
+        assert_eq!(min_frame_interval(CameraCadence::Fast), 0.033);
+        assert_eq!(min_frame_interval(CameraCadence::Resting), 0.125);
+        assert_eq!(min_frame_interval(CameraCadence::Passive), 0.250);
     }
 
     #[test]

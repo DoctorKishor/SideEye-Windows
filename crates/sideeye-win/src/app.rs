@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
 };
 
-use crate::camera::{CameraCapture, CameraEvent, CameraStatus};
+use crate::camera::{CameraCadence, CameraCapture, CameraEvent, CameraStatus};
 use crate::detector::{l2_normalize, DetectedFace, FaceDetector};
 use crate::hotkeys::{HotKeys, HOTKEY_PAUSE_ID, HOTKEY_RECENTER_ID, HOTKEY_UNLOCK_ID};
 use crate::overlay::ShieldOverlayController;
@@ -69,8 +69,9 @@ const ENROLL_NOTICE_SECS: f64 = 4.0;
 
 #[derive(Default)]
 struct WorkerFlags {
-    fast_tracking: Arc<AtomicBool>,
+    cadence: Arc<AtomicU8>,
     popover_visible: Arc<AtomicBool>,
+    look_away_enabled: Arc<AtomicBool>,
     auth_enabled: Arc<AtomicBool>,
     enrolling: Arc<AtomicBool>,
     force_embed: Arc<AtomicBool>,
@@ -165,8 +166,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
     let flags = WorkerFlags {
-        fast_tracking: camera.fast_tracking_flag(),
+        cadence: camera.cadence_flag(),
         popover_visible: Arc::new(AtomicBool::new(popover.is_visible())),
+        look_away_enabled: Arc::new(AtomicBool::new(settings.look_away_enabled)),
         auth_enabled: Arc::new(AtomicBool::new(
             settings.authorized_faces_only && !enrolled_faces.is_empty(),
         )),
@@ -182,8 +184,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let worker_rx = spawn_detector_worker(
         cam_rx,
-        Arc::clone(&flags.fast_tracking),
+        Arc::clone(&flags.cadence),
         Arc::clone(&flags.popover_visible),
+        Arc::clone(&flags.look_away_enabled),
         Arc::clone(&flags.auth_enabled),
         Arc::clone(&flags.enrolling),
         Arc::clone(&flags.force_embed),
@@ -192,7 +195,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         Arc::clone(&flags.away_active),
         Arc::clone(&flags.secondary_min_area_bits),
     );
-    if !demo && settings.enabled {
+    if !demo && settings.needs_camera(popover.is_visible()) {
         camera.start();
     }
 
@@ -291,6 +294,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     suspended = s;
                     apply_active_state(
                         &settings,
+                        popover.is_visible(),
                         suspended,
                         demo,
                         &mut camera,
@@ -312,6 +316,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 settings.save();
                 apply_active_state(
                     &settings,
+                    popover.is_visible(),
                     suspended,
                     demo,
                     &mut camera,
@@ -339,18 +344,36 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 match action {
                     TrayAction::TogglePopover => {
                         popover.toggle();
-                        flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
-                        if popover.is_visible() {
-                            camera.set_fast_tracking(true);
+                        let vis = popover.is_visible();
+                        flags.popover_visible.store(vis, Ordering::Relaxed);
+                        if vis {
+                            camera.set_cadence(CameraCadence::Fast);
                             popover_needs_repaint = true;
                             next_frame_deadline = Instant::now();
                         }
+                        apply_active_state(
+                            &settings,
+                            vis,
+                            suspended,
+                            demo,
+                            &mut camera,
+                            &mut overlay,
+                            &mut engine,
+                            &mut current_output,
+                            &mut current_faces,
+                            &mut auth_tags,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &flags,
+                            &enrolled_faces,
+                        );
                     }
                     TrayAction::ToggleEnabled => {
                         settings.enabled = !settings.enabled;
                         settings.save();
                         apply_active_state(
                             &settings,
+                            popover.is_visible(),
                             suspended,
                             demo,
                             &mut camera,
@@ -628,8 +651,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 }
                                 _ => f64::INFINITY,
                             };
-                            let fast = should_fast_track_camera(
+                            let cadence = compute_camera_cadence(
                                 popover.is_visible(),
+                                settings.look_away_enabled,
+                                settings.absent_enabled,
+                                settings.intruder_enabled,
                                 output.level,
                                 output.calibrating,
                                 current_faces.len(),
@@ -639,7 +665,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 mismatch_streak,
                                 enrollment.is_some(),
                             );
-                            camera.set_fast_tracking(fast);
+                            camera.set_cadence(cadence);
 
                             if let Some(file) = log_file.as_mut() {
                                 write_log_line(file, time_secs, &output, &current_faces);
@@ -761,7 +787,26 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         &update_ui,
                     );
                     popover_needs_repaint = false;
-                    flags.popover_visible.store(popover.is_visible(), Ordering::Relaxed);
+                    let vis_after = popover.is_visible();
+                    let was_vis = flags.popover_visible.swap(vis_after, Ordering::Relaxed);
+                    if vis_after != was_vis && !pa.settings_changed && !pa.reset_defaults {
+                        apply_active_state(
+                            &settings,
+                            vis_after,
+                            suspended,
+                            demo,
+                            &mut camera,
+                            &mut overlay,
+                            &mut engine,
+                            &mut current_output,
+                            &mut current_faces,
+                            &mut auth_tags,
+                            &mut mismatch_streak,
+                            &mut last_secondary_unauthorized,
+                            &flags,
+                            &enrolled_faces,
+                        );
+                    }
 
                     if let Some(recording_active) = pa.hotkey_recording_active {
                         if recording_active {
@@ -839,6 +884,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         );
                         apply_active_state(
                             &settings,
+                            popover.is_visible(),
                             suspended,
                             demo,
                             &mut camera,
@@ -940,6 +986,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         settings.save();
                         apply_active_state(
                             &settings,
+                            popover.is_visible(),
                             suspended,
                             demo,
                             &mut camera,
@@ -965,7 +1012,25 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                 }
             } else {
-                flags.popover_visible.store(false, Ordering::Relaxed);
+                let was_vis = flags.popover_visible.swap(false, Ordering::Relaxed);
+                if was_vis {
+                    apply_active_state(
+                        &settings,
+                        false,
+                        suspended,
+                        demo,
+                        &mut camera,
+                        &mut overlay,
+                        &mut engine,
+                        &mut current_output,
+                        &mut current_faces,
+                        &mut auth_tags,
+                        &mut mismatch_streak,
+                        &mut last_secondary_unauthorized,
+                        &flags,
+                        &enrolled_faces,
+                    );
+                }
             }
 
             let cam_unavailable = matches!(camera_status, CameraStatus::Unavailable(_));
@@ -1072,8 +1137,11 @@ fn reset_settings_to_defaults(settings: &mut Settings, engine: &mut ShieldEngine
 }
 
 #[allow(clippy::too_many_arguments)]
-fn should_fast_track_camera(
+fn compute_camera_cadence(
     popover_visible: bool,
+    look_away_enabled: bool,
+    absent_enabled: bool,
+    intruder_enabled: bool,
     output_level: f64,
     calibrating: bool,
     face_count: usize,
@@ -1082,15 +1150,25 @@ fn should_fast_track_camera(
     comfort_zone: f64,
     mismatch_streak: u8,
     enrolling: bool,
-) -> bool {
-    popover_visible
-        || output_level > 0.0
-        || calibrating
-        || face_count != 1
-        || has_close_secondary
-        || deviation > comfort_zone * 0.35
-        || mismatch_streak > 0
+) -> CameraCadence {
+    let look_away_fast = look_away_enabled
+        && (output_level > 0.0 || calibrating || deviation > comfort_zone * 0.35);
+    let absent_fast = (look_away_enabled || absent_enabled) && face_count == 0;
+    let intruder_fast = intruder_enabled && (has_close_secondary || face_count > 1);
+
+    if popover_visible
         || enrolling
+        || mismatch_streak > 0
+        || look_away_fast
+        || absent_fast
+        || intruder_fast
+    {
+        CameraCadence::Fast
+    } else if !look_away_enabled {
+        CameraCadence::Passive
+    } else {
+        CameraCadence::Resting
+    }
 }
 
 fn should_revert_empty_auth(
@@ -1164,7 +1242,7 @@ fn start_enrollment(
         samples: Vec::with_capacity(ENROLL_TARGET_SAMPLES),
     });
     flags.enrolling.store(true, Ordering::Relaxed);
-    flags.fast_tracking.store(true, Ordering::Relaxed);
+    flags.cadence.store(CameraCadence::Fast as u8, Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1278,7 @@ fn perform_emergency_unlock(
 #[allow(clippy::too_many_arguments)]
 fn apply_active_state(
     settings: &Settings,
+    popover_visible: bool,
     suspended: bool,
     demo: bool,
     camera: &mut CameraCapture,
@@ -1215,6 +1294,9 @@ fn apply_active_state(
 ) {
     engine.config = settings.engine_config();
     overlay.max_radius = settings.blur_strength;
+    flags
+        .look_away_enabled
+        .store(settings.look_away_enabled, Ordering::Relaxed);
     flags.auth_enabled.store(
         settings.authorized_faces_only && !enrolled_faces.is_empty(),
         Ordering::Relaxed,
@@ -1231,7 +1313,7 @@ fn apply_active_state(
         return;
     }
 
-    if settings.enabled && !suspended {
+    if settings.needs_camera(popover_visible) && !suspended {
         camera.start();
     } else {
         camera.stop();
@@ -1249,8 +1331,9 @@ fn apply_active_state(
 #[allow(clippy::too_many_arguments)]
 fn spawn_detector_worker(
     cam_rx: Receiver<CameraEvent>,
-    _fast_tracking: Arc<AtomicBool>,
+    _cadence: Arc<AtomicU8>,
     popover_visible: Arc<AtomicBool>,
+    look_away_enabled: Arc<AtomicBool>,
     auth_enabled: Arc<AtomicBool>,
     enrolling: Arc<AtomicBool>,
     force_embed: Arc<AtomicBool>,
@@ -1289,7 +1372,7 @@ fn spawn_detector_worker(
                                 &frame.rgb,
                                 frame.width,
                                 frame.height,
-                                true,
+                                look_away_enabled.load(Ordering::Relaxed),
                                 away_active.load(Ordering::Relaxed),
                                 popover_visible.load(Ordering::Relaxed),
                                 min_area,
@@ -1605,13 +1688,25 @@ mod tests {
     #[test]
     fn fast_tracking_triggers_on_popover_or_35_percent_deviation() {
         // Resting (8 fps): popover closed, centered within 35% of 15 deg (5.25 deg).
-        assert!(!should_fast_track_camera(false, 0.0, false, 1, false, 5.0, 15.0, 0, false));
+        assert_eq!(
+            compute_camera_cadence(false, true, true, true, 0.0, false, 1, false, 5.0, 15.0, 0, false),
+            CameraCadence::Resting
+        );
         // Over 35% comfort zone -> 30 fps.
-        assert!(should_fast_track_camera(false, 0.0, false, 1, false, 5.5, 15.0, 0, false));
+        assert_eq!(
+            compute_camera_cadence(false, true, true, true, 0.0, false, 1, false, 5.5, 15.0, 0, false),
+            CameraCadence::Fast
+        );
         // Close secondary face present -> 30 fps.
-        assert!(should_fast_track_camera(false, 0.0, false, 2, true, 1.0, 15.0, 0, false));
+        assert_eq!(
+            compute_camera_cadence(false, true, true, true, 0.0, false, 2, true, 1.0, 15.0, 0, false),
+            CameraCadence::Fast
+        );
         // Popover visible while centered -> 30 fps.
-        assert!(should_fast_track_camera(true, 0.0, false, 1, false, 1.0, 15.0, 0, false));
+        assert_eq!(
+            compute_camera_cadence(true, true, true, true, 0.0, false, 1, false, 1.0, 15.0, 0, false),
+            CameraCadence::Fast
+        );
     }
 
     #[test]
@@ -1632,5 +1727,31 @@ mod tests {
         assert!(settings.saved_center.is_none());
         assert!(engine.center.is_none(), "reset must clear center for fresh auto-calibration");
         assert_eq!(settings.hotkey_recenter.label, "Ctrl+Alt+C");
+    }
+
+    #[test]
+    fn passive_cadence_selected_when_look_away_off_and_idle() {
+        assert_eq!(
+            compute_camera_cadence(
+                false, // popover_visible
+                false, // look_away_enabled
+                true,  // absent_enabled
+                true,  // intruder_enabled
+                0.0,   // output_level
+                false, // calibrating
+                1,     // face_count
+                false, // has_close_secondary
+                45.0,  // large head deviation ignored when look_away_enabled == false
+                15.0,
+                0,
+                false,
+            ),
+            CameraCadence::Passive
+        );
+        // Active close secondary still boosts to Fast for intruder confirmation.
+        assert_eq!(
+            compute_camera_cadence(false, false, true, true, 0.0, false, 2, true, 0.0, 15.0, 0, false),
+            CameraCadence::Fast
+        );
     }
 }

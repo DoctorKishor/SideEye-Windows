@@ -76,13 +76,12 @@ pub struct EnrollmentProgress {
     pub label: String,
     pub collected: usize,
     pub target: usize,
-    pub face_id_sectors: u16,
-    pub pointer_angle_rad: f32,
-    pub pointer_magnitude: f32,
+    pub face_id_sectors: u64,
+    pub smooth_dx: f32,
+    pub smooth_dy: f32,
     pub target_angle_rad: Option<f32>,
     pub prompt: String,
     pub center_locked: bool,
-    pub can_finish_early: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +127,6 @@ pub struct PopoverActions {
     pub autostart_changed: bool,
     pub auth_toggled: Option<bool>,
     pub start_enrollment: bool,
-    pub finish_enrollment: bool,
     pub cancel_enrollment: bool,
     pub remove_face_id: Option<u64>,
     pub clear_all_faces: bool,
@@ -1205,9 +1203,6 @@ fn draw_authorized_faces_panel(
                         if ui.small_button("Cancel").clicked() {
                             actions.cancel_enrollment = true;
                         }
-                        if enrollment.can_finish_early && ui.small_button("Finish").clicked() {
-                            actions.finish_enrollment = true;
-                        }
                     });
                 });
                 ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
@@ -1540,11 +1535,11 @@ fn draw_face_id_overlay(
         Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
     );
 
-    let sector_count = 16usize;
+    let sector_count = 60usize;
     for s in 0..sector_count {
         let angle = (s as f32) * std::f32::consts::TAU / (sector_count as f32);
         let dir = Vec2::new(angle.cos(), angle.sin());
-        let done = (enrollment.face_id_sectors & (1u16 << s)) != 0;
+        let done = (enrollment.face_id_sectors & (1u64 << s)) != 0;
         let is_target = enrollment.target_angle_rad.is_some_and(|t| {
             let d = (angle - t).sin().atan2((angle - t).cos()).abs();
             d < 0.36
@@ -1554,48 +1549,33 @@ fn draw_face_id_overlay(
             (
                 ring_r - 2.0,
                 ring_r + 11.0,
-                Stroke::new(3.4, Color32::from_rgb(52, 211, 128)),
+                Stroke::new(2.2, Color32::from_rgb(52, 211, 128)),
             )
         } else if is_target {
             let alpha = (145.0 + 100.0 * pulse) as u8;
             (
                 ring_r - 1.0,
                 ring_r + 12.0,
-                Stroke::new(3.4, Color32::from_rgba_unmultiplied(70, 175, 255, alpha)),
+                Stroke::new(2.2, Color32::from_rgba_unmultiplied(70, 175, 255, alpha)),
             )
         } else {
             (
                 ring_r,
                 ring_r + 8.0,
-                Stroke::new(2.0, Color32::from_rgba_unmultiplied(185, 190, 200, 110)),
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(185, 190, 200, 110)),
             )
         };
         p.line_segment([center + dir * inner_r, center + dir * outer_r], stroke);
     }
 
     if enrollment.center_locked {
-        if let Some(t_ang) = enrollment.target_angle_rad {
-            let td = Vec2::new(t_ang.cos(), t_ang.sin());
-            let tip = center + td * (ring_r + 22.0 + 2.5 * pulse);
-            let wing1 = tip - Vec2::new((t_ang + 0.55).cos(), (t_ang + 0.55).sin()) * 8.0;
-            let wing2 = tip - Vec2::new((t_ang - 0.55).cos(), (t_ang - 0.55).sin()) * 8.0;
-            let cue_color = Color32::from_rgba_unmultiplied(90, 190, 255, 230);
-            p.line_segment([wing1, tip], Stroke::new(2.4, cue_color));
-            p.line_segment([wing2, tip], Stroke::new(2.4, cue_color));
-        }
-
-        let ga = enrollment.pointer_angle_rad;
+        let ga = enrollment.smooth_dy.atan2(enrollment.smooth_dx);
         let gd = Vec2::new(ga.cos(), ga.sin());
-        let mag = enrollment.pointer_magnitude.clamp(0.24, 1.0);
+        let mag = enrollment.smooth_dx.hypot(enrollment.smooth_dy).clamp(0.24, 1.0);
         let start = center + gd * 8.0;
         let tip = center + gd * (14.0 + (ring_r - 18.0) * mag);
         let ghost_color = Color32::from_rgba_unmultiplied(180, 255, 215, 195);
         p.line_segment([start, tip], Stroke::new(3.0, ghost_color));
-        let gw1 = tip - Vec2::new((ga + 0.52).cos(), (ga + 0.52).sin()) * 9.0;
-        let gw2 = tip - Vec2::new((ga - 0.52).cos(), (ga - 0.52).sin()) * 9.0;
-        p.line_segment([gw1, tip], Stroke::new(3.0, ghost_color));
-        p.line_segment([gw2, tip], Stroke::new(3.0, ghost_color));
-        p.circle_filled(center, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160));
     } else {
         p.circle_stroke(
             center,
@@ -2924,21 +2904,19 @@ mod tests {
             active: true,
             label: "Face 1".to_string(),
             collected: 4,
-            target: 16,
+            target: 60,
             face_id_sectors: 0x000F,
-            pointer_angle_rad: std::f32::consts::PI,
-            pointer_magnitude: 0.85,
+            smooth_dx: 0.5,
+            smooth_dy: 0.0,
             target_angle_rad: Some(0.0),
             prompt: "Turn slowly right".to_string(),
             center_locked: true,
-            can_finish_early: true,
         };
         let update_ui = UpdateUiState::default();
         let ctx = Context::default();
         let mut switch_y = None;
         let mut switch_x = None;
         let mut found_prompt = false;
-        let mut found_finish = false;
         let mut found_clear_label = false;
 
         fn scan_text(
@@ -2993,11 +2971,6 @@ mod tests {
             if p.is_some() {
                 found_prompt = true;
             }
-            let mut fin = None;
-            scan_text(&cs.shape, "Finish", &mut fin);
-            if fin.is_some() {
-                found_finish = true;
-            }
             let mut clr = None;
             scan_text(&cs.shape, "Keep SideEye window clear", &mut clr);
             if let Some(pos) = clr {
@@ -3007,7 +2980,6 @@ mod tests {
             }
         }
         assert!(found_prompt, "Face ID prompt pill should render inside preview");
-        assert!(found_finish, "Finish early button should render during Face ID sweep");
         assert!(found_clear_label, "Keep SideEye window clear toggle row missing");
 
         let click = Pos2::new(switch_x.unwrap(), switch_y.unwrap());

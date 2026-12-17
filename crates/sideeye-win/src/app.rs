@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-    TIMER_ALL_ACCESS,
+    CreateEventW, CreateMutexW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -37,8 +37,8 @@ use crate::detector::{l2_normalize, DetectedFace, FaceDetector};
 use crate::hotkeys::{HotKeys, HOTKEY_PAUSE_ID, HOTKEY_RECENTER_ID, HOTKEY_UNLOCK_ID};
 use crate::overlay::ShieldOverlayController;
 use crate::settings::{
-    best_face_match, load_enrolled_faces, next_face_id, next_face_label, save_enrolled_faces,
-    EnrolledFace, Settings,
+    best_face_match, detect_power_profile, load_enrolled_faces, next_face_id, next_face_label,
+    save_enrolled_faces, EnrolledFace, PowerProfile, Settings,
 };
 use crate::ui::popover::{
     EnrollmentProgress, FaceAuthTag, PopoverWindow, UpdateStatus, UpdateUiState,
@@ -52,12 +52,14 @@ const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0xA;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 
 /// Locked 60 fps cadence (~16.67 ms) while screen blur overlay is active.
 const OVERLAY_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-/// Open popover UI repaint cadence (~30 fps); 0 fps when closed.
+/// Open popover UI repaint cadence (~30 fps on AC, ~15 fps on battery); 0 fps when closed.
 const POPOVER_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+const POPOVER_BATTERY_INTERVAL: Duration = Duration::from_nanos(66_666_667);
 /// Normal periodic embedding refresh while a face stays present.
 const EMBED_REFRESH_SECS: f64 = 1.5;
 /// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
@@ -65,9 +67,8 @@ const MISMATCH_RECHECK_SECS: f64 = 0.4;
 /// Minimum interval between enrollment samples (~0.10s per angle sample).
 const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
 const FACE_ID_CENTER_SAMPLES: usize = 3;
-const FACE_ID_SECTORS: usize = 16;
-const FACE_ID_MIN_SECTORS_COMPLETE: u32 = 12;
-const FACE_ID_MIN_SECTORS_EARLY: u32 = 4;
+const FACE_ID_SECTORS: usize = 60;
+const FACE_ID_COMPLETE_MASK: u64 = (1u64 << FACE_ID_SECTORS) - 1;
 const FACE_ID_SWEEP_RADIUS_DEG: f32 = 10.5;
 const FACE_ID_FRONTAL_YAW_LIMIT: f64 = 32.0;
 const FACE_ID_FRONTAL_PITCH_LIMIT: f64 = 26.0;
@@ -75,6 +76,30 @@ const SESSION_VERIFY_GRACE_SECS: f64 = 1.5;
 const MISMATCH_LOCK_STRIKES: u8 = 3;
 const DUPLICATE_ENROLL_SIMILARITY: f32 = 0.75;
 const ENROLL_NOTICE_SECS: f64 = 4.0;
+
+struct WakeEvent(HANDLE);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<Self> {
+        unsafe { CreateEventW(None, false, false, None).ok().map(Self) }
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 #[derive(Default)]
 struct WorkerFlags {
@@ -87,6 +112,7 @@ struct WorkerFlags {
     mismatch_active: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
     away_active: Arc<AtomicBool>,
+    battery_saver: Arc<AtomicBool>,
     secondary_min_area_bits: Arc<AtomicU32>,
 }
 
@@ -111,12 +137,11 @@ struct EnrollmentCollector {
     base_yaw: f64,
     base_pitch: f64,
     center_locked: bool,
-    sectors: u16,
+    sectors: u64,
     last_sector: Option<usize>,
-    cardinal_mask: u8,
-    cardinal_samples: [Vec<Vec<f32>>; 4],
-    pointer_angle_rad: f32,
-    pointer_magnitude: f32,
+    octant_samples: [Vec<Vec<f32>>; 8],
+    smooth_dx: f32,
+    smooth_dy: f32,
     face_present: bool,
 }
 
@@ -132,10 +157,9 @@ impl EnrollmentCollector {
             center_locked: false,
             sectors: 0,
             last_sector: None,
-            cardinal_mask: 0,
-            cardinal_samples: Default::default(),
-            pointer_angle_rad: 0.0,
-            pointer_magnitude: 0.0,
+            octant_samples: Default::default(),
+            smooth_dx: 0.0,
+            smooth_dy: 0.0,
             face_present: true,
         }
     }
@@ -147,32 +171,13 @@ impl EnrollmentCollector {
         if !self.center_locked {
             return ("Look straight at the camera".to_string(), None);
         }
-        // Prompt uncovered cardinal directions first: Left (pi), Right (0), Up (-pi/2), Down (+pi/2).
-        if (self.cardinal_mask & (1 << 2)) == 0 {
-            return (
-                "Turn slowly left".to_string(),
-                Some(std::f32::consts::PI),
-            );
-        }
-        if (self.cardinal_mask & (1 << 0)) == 0 {
-            return ("Turn slowly right".to_string(), Some(0.0));
-        }
-        if (self.cardinal_mask & (1 << 3)) == 0 {
-            return (
-                "Tilt slightly up".to_string(),
-                Some(-std::f32::consts::FRAC_PI_2),
-            );
-        }
-        if (self.cardinal_mask & (1 << 1)) == 0 {
-            return (
-                "Tilt slightly down".to_string(),
-                Some(std::f32::consts::FRAC_PI_2),
-            );
-        }
         for s in 0..FACE_ID_SECTORS {
-            if (self.sectors & (1u16 << s)) == 0 {
+            if (self.sectors & (1u64 << s)) == 0 {
                 let angle = (s as f32) * std::f32::consts::TAU / (FACE_ID_SECTORS as f32);
-                return ("Slowly rotate head in a circle".to_string(), Some(angle));
+                return (
+                    "Move your head slowly to complete the circle".to_string(),
+                    Some(angle),
+                );
             }
         }
         ("Complete!".to_string(), None)
@@ -195,13 +200,11 @@ impl EnrollmentCollector {
                 FACE_ID_CENTER_SAMPLES
             },
             face_id_sectors: self.sectors,
-            pointer_angle_rad: self.pointer_angle_rad,
-            pointer_magnitude: self.pointer_magnitude,
+            smooth_dx: self.smooth_dx,
+            smooth_dy: self.smooth_dy,
             target_angle_rad,
             prompt,
             center_locked: self.center_locked,
-            can_finish_early: self.center_locked
-                && self.sectors.count_ones() >= FACE_ID_MIN_SECTORS_EARLY,
         }
     }
 }
@@ -212,6 +215,7 @@ struct CoordEvents {
     recenter: bool,
     emergency_unlock: bool,
     suspended: Option<bool>,
+    power_changed: bool,
     display_changed: bool,
 }
 
@@ -245,7 +249,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let mut overlay = ShieldOverlayController::new(settings.blur_strength, settings.multi_monitor);
     overlay.rebuild_monitors();
-    let mut engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
+    let mut active_power = resolve_power_profile(settings.auto_battery_saver, detect_power_profile());
+    let mut engine = ShieldEngine::new(
+        settings.engine_config_for_power(active_power),
+        settings.saved_head_pose(),
+    );
     engine.config.monitor_span = overlay.monitor_span();
 
     let mut coord_events = Box::new(CoordEvents::default());
@@ -274,6 +282,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
     sync_window_blur_mode(&popover, &mut overlay, settings.keep_window_clear);
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
+    camera.set_battery_saver(active_power == PowerProfile::BatterySaver);
+    camera.set_subsample_half(!popover.is_visible());
+    let buffer_pool = camera.buffer_pool();
+    let wake_event = WakeEvent::new().map(Arc::new);
     let flags = WorkerFlags {
         cadence: camera.cadence_flag(),
         popover_visible: Arc::new(AtomicBool::new(popover.is_visible())),
@@ -286,6 +298,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         mismatch_active: Arc::new(AtomicBool::new(false)),
         check_intruder_auth: Arc::new(AtomicBool::new(settings.intruder_enabled)),
         away_active: Arc::new(AtomicBool::new(false)),
+        battery_saver: Arc::new(AtomicBool::new(active_power == PowerProfile::BatterySaver)),
         secondary_min_area_bits: Arc::new(AtomicU32::new(
             (settings.intruder_min_area as f32).to_bits(),
         )),
@@ -302,7 +315,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         Arc::clone(&flags.mismatch_active),
         Arc::clone(&flags.check_intruder_auth),
         Arc::clone(&flags.away_active),
+        Arc::clone(&flags.battery_saver),
         Arc::clone(&flags.secondary_min_area_bits),
+        Arc::clone(&buffer_pool),
+        wake_event.as_ref().map(Arc::clone),
     );
     if !demo && settings.needs_camera(popover.is_visible()) {
         camera.start();
@@ -386,7 +402,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 }
                 apply_active_state(
                     &settings,
+                    active_power,
                     became_visible,
+                    enrollment.is_some(),
                     suspended,
                     demo,
                     &mut camera,
@@ -400,6 +418,34 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     &flags,
                     &enrolled_faces,
                 );
+            }
+
+            if coord_events.power_changed {
+                coord_events.power_changed = false;
+                let next_power =
+                    resolve_power_profile(settings.auto_battery_saver, detect_power_profile());
+                if next_power != active_power {
+                    active_power = next_power;
+                    apply_active_state(
+                        &settings,
+                        active_power,
+                        popover.is_visible(),
+                        enrollment.is_some(),
+                        suspended,
+                        demo,
+                        &mut camera,
+                        &mut overlay,
+                        &mut engine,
+                        &mut current_output,
+                        &mut current_faces,
+                        &mut auth_tags,
+                        &mut mismatch_streak,
+                        &mut last_secondary_unauthorized,
+                        &flags,
+                        &enrolled_faces,
+                    );
+                    popover_needs_repaint = true;
+                }
             }
 
             if coord_events.display_changed {
@@ -430,7 +476,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     suspended = s;
                     apply_active_state(
                         &settings,
+                        active_power,
                         popover.is_visible(),
+                        enrollment.is_some(),
                         suspended,
                         demo,
                         &mut camera,
@@ -452,7 +500,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 settings.save();
                 apply_active_state(
                     &settings,
+                    active_power,
                     popover.is_visible(),
+                    enrollment.is_some(),
                     suspended,
                     demo,
                     &mut camera,
@@ -490,7 +540,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         }
                         apply_active_state(
                             &settings,
+                            active_power,
                             vis,
+                            enrollment.is_some(),
                             suspended,
                             demo,
                             &mut camera,
@@ -510,7 +562,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         settings.save();
                         apply_active_state(
                             &settings,
+                            active_power,
                             popover.is_visible(),
+                            enrollment.is_some(),
                             suspended,
                             demo,
                             &mut camera,
@@ -546,6 +600,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             settings.save();
                             tray.set_authorized_faces_checked(true);
                             start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                            camera.set_subsample_half(false);
+                            overlay.set_target(0.0, ShieldReason::None, None);
+                            current_output = ShieldOutput::CLEAR;
                             if !popover.is_visible() {
                                 popover.show();
                                 flags.popover_visible.store(true, Ordering::Relaxed);
@@ -638,6 +695,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                     enroll_notice = Some((msg, Instant::now()));
                                 }
                                 flags.enrolling.store(false, Ordering::Relaxed);
+                                camera.set_subsample_half(!popover.is_visible());
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
                                 primary_verified_in_session = true;
@@ -787,7 +845,12 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 faces.iter().map(|f| f.sample).collect()
                             };
 
-                            let output = engine.process(&samples, time_secs);
+                            let output = if enrollment.is_some() {
+                                engine.clear_intruder_hold();
+                                ShieldOutput::CLEAR
+                            } else {
+                                engine.process(&samples, time_secs)
+                            };
                             flags
                                 .away_active
                                 .store(engine.is_away_active(), Ordering::Relaxed);
@@ -795,10 +858,21 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             current_faces = faces;
 
                             if popover.is_visible() {
-                                if let Some(frame_rgb) = rgb.as_deref() {
-                                    popover.update_camera_frame(frame_rgb, width, height);
+                                if let Some(frame_rgb) = rgb {
+                                    popover.update_camera_frame(&frame_rgb, width, height);
+                                    if let Ok(mut pool) = buffer_pool.try_lock() {
+                                        if pool.len() < 3 {
+                                            pool.push(frame_rgb);
+                                        }
+                                    }
                                 }
                                 popover_needs_repaint = true;
+                            } else if let Some(frame_rgb) = rgb {
+                                if let Ok(mut pool) = buffer_pool.try_lock() {
+                                    if pool.len() < 3 {
+                                        pool.push(frame_rgb);
+                                    }
+                                }
                             }
 
                             let has_close_secondary = current_faces
@@ -950,7 +1024,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     if vis_after != was_vis && !pa.settings_changed && !pa.reset_defaults {
                         apply_active_state(
                             &settings,
+                            active_power,
                             vis_after,
+                            enrollment.is_some(),
                             suspended,
                             demo,
                             &mut camera,
@@ -1041,9 +1117,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             &mut auth_tags,
                             &mut current_output,
                         );
+                        active_power = resolve_power_profile(
+                            settings.auto_battery_saver,
+                            detect_power_profile(),
+                        );
                         apply_active_state(
                             &settings,
+                            active_power,
                             popover.is_visible(),
+                            enrollment.is_some(),
                             suspended,
                             demo,
                             &mut camera,
@@ -1086,6 +1168,9 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             );
                         } else if enrolled_faces.is_empty() {
                             start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+                            camera.set_subsample_half(false);
+                            overlay.set_target(0.0, ShieldReason::None, None);
+                            current_output = ShieldOutput::CLEAR;
                         } else {
                             flags.auth_enabled.store(true, Ordering::Relaxed);
                             flags.force_embed.store(true, Ordering::Relaxed);
@@ -1094,28 +1179,14 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     if pa.start_enrollment {
                         enroll_notice = None;
                         start_enrollment(&enrolled_faces, &mut enrollment, &flags);
-                    }
-                    if pa.finish_enrollment {
-                        if let Some(notice) = finalize_enrollment(&mut enrolled_faces, &mut enrollment) {
-                            save_enrolled_faces(&enrolled_faces);
-                            if let Some(msg) = notice {
-                                enroll_notice = Some((msg, Instant::now()));
-                            }
-                            flags.enrolling.store(false, Ordering::Relaxed);
-                            mismatch_streak = 0;
-                            last_secondary_unauthorized = false;
-                            primary_verified_in_session = true;
-                            flags.mismatch_active.store(false, Ordering::Relaxed);
-                            flags
-                                .auth_enabled
-                                .store(settings.authorized_faces_only, Ordering::Relaxed);
-                            flags.force_embed.store(true, Ordering::Relaxed);
-                            engine.clear_intruder_hold();
-                        }
+                        camera.set_subsample_half(false);
+                        overlay.set_target(0.0, ShieldReason::None, None);
+                        current_output = ShieldOutput::CLEAR;
                     }
                     if pa.cancel_enrollment {
                         enrollment = None;
                         flags.enrolling.store(false, Ordering::Relaxed);
+                        camera.set_subsample_half(!popover.is_visible());
                         if settings.authorized_faces_only && enrolled_faces.is_empty() {
                             settings.authorized_faces_only = false;
                             settings.save();
@@ -1165,9 +1236,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                     if pa.settings_changed {
                         settings.save();
+                        active_power = resolve_power_profile(
+                            settings.auto_battery_saver,
+                            detect_power_profile(),
+                        );
                         apply_active_state(
                             &settings,
+                            active_power,
                             popover.is_visible(),
+                            enrollment.is_some(),
                             suspended,
                             demo,
                             &mut camera,
@@ -1203,10 +1280,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                 current_output.reason,
             ));
 
+            let ui_interval = if active_power == PowerProfile::BatterySaver {
+                POPOVER_BATTERY_INTERVAL
+            } else {
+                POPOVER_FRAME_INTERVAL
+            };
             let frame_period = if !overlay.is_clear() {
                 Some(OVERLAY_FRAME_INTERVAL)
             } else if popover.is_visible() {
-                Some(POPOVER_FRAME_INTERVAL)
+                Some(ui_interval)
             } else {
                 None
             };
@@ -1220,24 +1302,26 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     }
                 }
                 let wait_dur = next_frame_deadline.saturating_duration_since(now);
-                let max_wait = period.as_millis().clamp(16, 40) as u32;
+                let max_wait = period.as_millis().clamp(16, 80) as u32;
+                let mut wait_handles = [HANDLE::default(); 2];
+                let mut n_handles = 0usize;
                 if let Some(ref timer) = frame_timer {
                     if timer.arm(wait_dur) {
-                        let handles = [timer.handle];
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            Some(&handles),
-                            max_wait,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
-                    } else {
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            None,
-                            wait_dur.as_millis().clamp(1, max_wait as u128) as u32,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
+                        wait_handles[n_handles] = timer.handle;
+                        n_handles += 1;
                     }
+                }
+                if let Some(ref ev) = wake_event {
+                    wait_handles[n_handles] = ev.0;
+                    n_handles += 1;
+                }
+                if n_handles > 0 {
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        Some(&wait_handles[..n_handles]),
+                        max_wait,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
                 } else {
                     let _ = MsgWaitForMultipleObjectsEx(
                         None,
@@ -1247,6 +1331,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     );
                 }
                 next_frame_deadline += period;
+            } else if let Some(ref ev) = wake_event {
+                let handles = [ev.0];
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    500,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                next_frame_deadline = Instant::now();
             } else {
                 let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 next_frame_deadline = Instant::now();
@@ -1408,6 +1501,14 @@ fn average_normalized(samples: &[Vec<f32>]) -> Option<Vec<f32>> {
     Some(avg)
 }
 
+fn resolve_power_profile(auto_battery_saver: bool, hw_power: PowerProfile) -> PowerProfile {
+    if auto_battery_saver {
+        hw_power
+    } else {
+        PowerProfile::AcRealtime
+    }
+}
+
 fn finalize_enrollment(
     enrolled_faces: &mut Vec<EnrolledFace>,
     enrollment: &mut Option<EnrollmentCollector>,
@@ -1415,7 +1516,7 @@ fn finalize_enrollment(
     let col = enrollment.as_ref()?;
     let front_avg = average_normalized(&col.center_samples)?;
     let mut extras = Vec::new();
-    for bucket in &col.cardinal_samples {
+    for bucket in &col.octant_samples {
         if let Some(c) = average_normalized(bucket) {
             extras.push(c);
         }
@@ -1452,8 +1553,8 @@ fn finalize_enrollment(
     Some(notice)
 }
 
-/// Drives the Face ID center-lock + 360° head-sweep enrollment state machine.
-/// Returns `Some(notice)` once completed and saved into `enrolled_faces`.
+/// Drives the Face ID center-lock + 60-tick 360° head-sweep enrollment state machine.
+/// Returns `Some(notice)` once all 60/60 radial sectors are filled and saved into `enrolled_faces`.
 fn process_enrollment_frame(
     enrolled_faces: &mut Vec<EnrolledFace>,
     enrollment: &mut Option<EnrollmentCollector>,
@@ -1464,13 +1565,15 @@ fn process_enrollment_frame(
     let col = enrollment.as_mut()?;
     let Some(sample) = primary_sample else {
         col.face_present = false;
-        col.pointer_magnitude = 0.0;
+        col.smooth_dx *= 0.85;
+        col.smooth_dy *= 0.85;
         return None;
     };
     col.face_present = true;
 
     if !col.center_locked {
-        col.pointer_magnitude = 0.0;
+        col.smooth_dx = 0.0;
+        col.smooth_dy = 0.0;
         if sample.yaw.abs() <= 18.0 && sample.pitch.abs() <= 16.0 {
             if let Some(e) = emb {
                 col.center_samples.push(e);
@@ -1487,44 +1590,50 @@ fn process_enrollment_frame(
         return None;
     }
 
-    // Mirrored camera directions: own left (+yaw) moves pointer left (-x); down (+pitch) moves down (+y).
-    let dx = -(sample.yaw - col.base_yaw) as f32;
-    let dy = (sample.pitch - col.base_pitch) as f32;
-    let radius = dx.hypot(dy);
-    col.pointer_magnitude = (radius / 20.0).clamp(0.0, 1.0);
-    let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
-    if radius > 3.5 {
-        col.pointer_angle_rad = angle;
-    }
+    // Mirrored camera directions: own left (+yaw) moves negative X; down (+pitch) moves positive Y.
+    let deg_dx = -(sample.yaw - col.base_yaw) as f32;
+    let deg_dy = (sample.pitch - col.base_pitch) as f32;
+    let raw_nx = (deg_dx / 24.0).clamp(-1.0, 1.0);
+    let raw_ny = (deg_dy / 20.0).clamp(-1.0, 1.0);
+    col.smooth_dx += 0.22 * (raw_nx - col.smooth_dx);
+    col.smooth_dy += 0.22 * (raw_ny - col.smooth_dy);
 
+    let radius = deg_dx.hypot(deg_dy);
     if radius >= FACE_ID_SWEEP_RADIUS_DEG {
+        let angle = deg_dy.atan2(deg_dx).rem_euclid(std::f32::consts::TAU);
         let sector =
             ((angle / std::f32::consts::TAU * (FACE_ID_SECTORS as f32)).round() as usize)
                 % FACE_ID_SECTORS;
-        col.sectors |= 1u16 << sector;
-        // Bridge 1-step adjacent sector gaps for smooth continuous sweep feedback.
+        for off in [-1isize, 0, 1] {
+            let s = (sector as isize + off).rem_euclid(FACE_ID_SECTORS as isize) as usize;
+            col.sectors |= 1u64 << s;
+        }
+        // Smoothly bridge short fast sweeps along the shorter angular path.
         if let Some(prev) = col.last_sector {
             let cw = (sector + FACE_ID_SECTORS - prev) % FACE_ID_SECTORS;
             let ccw = (prev + FACE_ID_SECTORS - sector) % FACE_ID_SECTORS;
-            if cw == 2 {
-                col.sectors |= 1u16 << ((prev + 1) % FACE_ID_SECTORS);
-            } else if ccw == 2 {
-                col.sectors |= 1u16 << ((sector + 1) % FACE_ID_SECTORS);
+            if cw > 1 && cw <= 6 {
+                for step in 1..cw {
+                    col.sectors |= 1u64 << ((prev + step) % FACE_ID_SECTORS);
+                }
+            } else if ccw > 1 && ccw <= 6 {
+                for step in 1..ccw {
+                    col.sectors |= 1u64 << ((sector + step) % FACE_ID_SECTORS);
+                }
             }
         }
         col.last_sector = Some(sector);
 
-        // Nearest cardinal bucket: 0=Right, 1=Down, 2=Left, 3=Up
-        let bucket = ((sector + 2) / 4) % 4;
-        col.cardinal_mask |= 1u8 << bucket;
+        // 8 compass octants around circle -> complete 9-angle 3D face profile
+        let octant = ((angle / std::f32::consts::TAU * 8.0).round() as usize) % 8;
         if let Some(e) = emb {
-            if col.cardinal_samples[bucket].len() < 3 {
-                col.cardinal_samples[bucket].push(e);
+            if col.octant_samples[octant].len() < 2 {
+                col.octant_samples[octant].push(e);
             }
         }
     }
 
-    if col.cardinal_mask == 0b1111 && col.sectors.count_ones() >= FACE_ID_MIN_SECTORS_COMPLETE {
+    if col.sectors == FACE_ID_COMPLETE_MASK {
         return finalize_enrollment(enrolled_faces, enrollment);
     }
     None
@@ -1574,7 +1683,9 @@ fn perform_emergency_unlock(
 #[allow(clippy::too_many_arguments)]
 fn apply_active_state(
     settings: &Settings,
+    active_power: PowerProfile,
     popover_visible: bool,
+    enrolling: bool,
     suspended: bool,
     demo: bool,
     camera: &mut CameraCapture,
@@ -1588,9 +1699,13 @@ fn apply_active_state(
     flags: &WorkerFlags,
     enrolled_faces: &[EnrolledFace],
 ) {
-    engine.config = settings.engine_config();
+    engine.config = settings.engine_config_for_power(active_power);
     engine.config.monitor_span = overlay.monitor_span();
     overlay.max_radius = settings.blur_strength;
+    let is_battery = active_power == PowerProfile::BatterySaver;
+    camera.set_battery_saver(is_battery);
+    camera.set_subsample_half(!popover_visible && !enrolling);
+    flags.battery_saver.store(is_battery, Ordering::Relaxed);
     flags
         .look_away_enabled
         .store(settings.look_away_enabled, Ordering::Relaxed);
@@ -1621,7 +1736,10 @@ fn apply_active_state(
         *mismatch_streak = 0;
         *last_secondary_unauthorized = false;
         flags.mismatch_active.store(false, Ordering::Relaxed);
-        *engine = ShieldEngine::new(settings.engine_config(), settings.saved_head_pose());
+        *engine = ShieldEngine::new(
+            settings.engine_config_for_power(active_power),
+            settings.saved_head_pose(),
+        );
         engine.config.monitor_span = overlay.monitor_span();
     }
 }
@@ -1638,7 +1756,10 @@ fn spawn_detector_worker(
     mismatch_active: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
     away_active: Arc<AtomicBool>,
+    battery_saver: Arc<AtomicBool>,
     secondary_min_area_bits: Arc<AtomicU32>,
+    buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    wake_event: Option<Arc<WakeEvent>>,
 ) -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::sync_channel(4);
     thread::Builder::new()
@@ -1648,6 +1769,9 @@ fn spawn_detector_worker(
                 Ok(d) => Some(d),
                 Err(err) => {
                     let _ = tx.send(WorkerMsg::CameraStatus(CameraStatus::Unavailable(err)));
+                    if let Some(ev) = wake_event.as_ref() {
+                        ev.signal();
+                    }
                     None
                 }
             };
@@ -1661,11 +1785,18 @@ fn spawn_detector_worker(
                 match evt {
                     CameraEvent::Status(st) => {
                         let _ = tx.send(WorkerMsg::CameraStatus(st));
+                        if let Some(ev) = wake_event.as_ref() {
+                            ev.signal();
+                        }
                     }
                     CameraEvent::Frame(frame) => {
                         let is_enrolling = enrolling.load(Ordering::Relaxed);
+                        let is_auth = auth_enabled.load(Ordering::Relaxed);
                         let min_area = f32::from_bits(secondary_min_area_bits.load(Ordering::Relaxed)) as f64;
                         let faces = if let Some(det) = detector.as_mut() {
+                            if !is_auth && !is_enrolling && det.has_embedder_loaded() {
+                                det.unload_embedder();
+                            }
                             det.detect_with_options(
                                 &frame.rgb,
                                 frame.width,
@@ -1676,7 +1807,7 @@ fn spawn_detector_worker(
                                 min_area,
                                 check_intruder_auth.load(Ordering::Relaxed),
                                 is_enrolling,
-                                false,
+                                battery_saver.load(Ordering::Relaxed),
                             )
                             .unwrap_or_default()
                         } else {
@@ -1761,6 +1892,11 @@ fn spawn_detector_worker(
                         let send_rgb = if popover_visible.load(Ordering::Relaxed) {
                             Some(frame.rgb)
                         } else {
+                            if let Ok(mut pool) = buffer_pool.try_lock() {
+                                if pool.len() < 3 {
+                                    pool.push(frame.rgb);
+                                }
+                            }
                             None
                         };
                         let _ = tx.try_send(WorkerMsg::FrameResult {
@@ -1772,6 +1908,9 @@ fn spawn_detector_worker(
                             height: frame.height,
                             time_secs: frame.time_secs,
                         });
+                        if let Some(ev) = wake_event.as_ref() {
+                            ev.signal();
+                        }
                     }
                 }
             }
@@ -1912,6 +2051,8 @@ unsafe extern "system" fn coord_wndproc(
                 events.suspended = Some(true);
             } else if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                 events.suspended = Some(false);
+            } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                events.power_changed = true;
             }
             LRESULT(1)
         }
@@ -2107,10 +2248,10 @@ mod tests {
         }
         assert!(enrollment.as_ref().unwrap().to_progress().center_locked);
 
-        // Sweep around all 16 directions (turn left/down/right/up in a circle).
+        // Sweep around all 60 directions (turn left/down/right/up in a circle).
         let mut completed = None;
-        for step in 0..16 {
-            let angle = (step as f64) * std::f64::consts::TAU / 16.0;
+        for step in 0..=60 {
+            let angle = (step as f64) * std::f64::consts::TAU / 60.0;
             // Mirrored dx = -(yaw - base_yaw), dy = pitch - base_pitch
             let dyaw = -16.0 * angle.cos();
             let dpitch = 16.0 * angle.sin();
@@ -2144,5 +2285,84 @@ mod tests {
         assert_eq!(visibility_transition(true, false), Some(false));
         assert_eq!(visibility_transition(true, true), None);
         assert_eq!(visibility_transition(false, false), None);
+    }
+
+    #[test]
+    fn face_id_requires_all_60_ticks_and_stores_9_angle_profile() {
+        let mut enrolled_faces: Vec<EnrolledFace> = Vec::new();
+        let mut enrollment: Option<EnrollmentCollector> = None;
+        let flags = Arc::new(WorkerFlags::default());
+
+        start_enrollment(&enrolled_faces, &mut enrollment, &flags);
+        let mut emb_front = vec![0.0f32; 128];
+        emb_front[0] = 1.0;
+
+        for i in 0..3 {
+            assert!(process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(0.0, 0.0, 0.10)),
+                Some(emb_front.clone()),
+                i as f64 * 0.1,
+            )
+            .is_none());
+        }
+
+        // Half-circle sweep (0..pi): must NOT finish early.
+        for step in 0..15 {
+            let angle = (step as f64) * std::f64::consts::PI / 15.0;
+            let dyaw = -16.0 * angle.cos();
+            let dpitch = 16.0 * angle.sin();
+            let mut emb_dir = vec![0.0f32; 128];
+            emb_dir[1 + (step % 8)] = 1.0;
+            let res = process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(dyaw, dpitch, 0.10)),
+                Some(emb_dir),
+                1.0 + step as f64 * 0.1,
+            );
+            assert!(res.is_none(), "must not complete before all 60 ticks are filled");
+        }
+        let mid_prog = enrollment.as_ref().unwrap().to_progress();
+        assert_eq!(mid_prog.target, 60);
+        assert!(mid_prog.face_id_sectors.count_ones() < 60);
+
+        // Complete the full 360° circle across all 60 ticks.
+        let mut completed = None;
+        for step in 0..=60 {
+            let angle = (step as f64) * std::f64::consts::TAU / 60.0;
+            let dyaw = -16.0 * angle.cos();
+            let dpitch = 16.0 * angle.sin();
+            let mut emb_dir = vec![0.0f32; 128];
+            emb_dir[1 + ((step * 8 / 60) % 8)] = 1.0;
+            completed = process_enrollment_frame(
+                &mut enrolled_faces,
+                &mut enrollment,
+                Some(&FaceSample::new(dyaw, dpitch, 0.10)),
+                Some(emb_dir),
+                3.0 + step as f64 * 0.1,
+            );
+            if completed.is_some() {
+                break;
+            }
+        }
+        assert!(completed.is_some(), "expected completion once all 60 ticks fill");
+        assert!(enrollment.is_none());
+        assert_eq!(enrolled_faces.len(), 1);
+        assert_eq!(
+            enrolled_faces[0].extra_embeddings.len(),
+            8,
+            "expected all 8 compass octants + 1 front anchor = 9 embeddings"
+        );
+    }
+
+    #[test]
+    fn power_status_update_toggles_battery_saver_config() {
+        let s = Settings::default();
+        assert_eq!(resolve_power_profile(false, PowerProfile::BatterySaver), PowerProfile::AcRealtime);
+        assert_eq!(resolve_power_profile(true, PowerProfile::BatterySaver), PowerProfile::BatterySaver);
+        let cfg = s.engine_config_for_power(PowerProfile::BatterySaver);
+        assert_eq!(cfg.smoothing_min_cutoff, 1.8);
     }
 }

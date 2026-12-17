@@ -720,6 +720,7 @@ impl PopoverWindow {
 
 pub(crate) const COMFORT_ZONE_RANGE: std::ops::RangeInclusive<f64> = 5.0..=60.0;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn draw_popover_ui(
     ui: &mut egui::Ui,

@@ -126,6 +126,7 @@ impl FaceDetector {
         self.embedder = None;
     }
 
+    #[cfg(test)]
     fn ensure_embedder(&mut self) -> Result<&mut Session, String> {
         if self.embedder.is_none() {
             self.embedder = Some(Self::build_cpu_session(&self._env, MOBILEFACENET_ONNX)?);

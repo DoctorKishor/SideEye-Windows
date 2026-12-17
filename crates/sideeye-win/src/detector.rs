@@ -10,8 +10,10 @@ static YUNET_ONNX: &[u8] = include_bytes!("../assets/yunet.onnx");
 static WHENET_ONNX: &[u8] = include_bytes!("../assets/whenet.onnx");
 static MOBILEFACENET_ONNX: &[u8] = include_bytes!("../assets/mobilefacenet.onnx");
 
-const MIN_CONFIDENCE: f32 = 0.5;
+const MIN_CONFIDENCE: f32 = 0.62;
+const SECONDARY_MIN_CONFIDENCE: f32 = 0.70;
 const NMS_IOU_THRESHOLD: f32 = 0.3;
+const NMS_IOM_THRESHOLD: f32 = 0.45;
 pub const PRIMARY_NOSE_OFFSET_SKIP_RATIO: f32 = 0.18;
 pub const PRIMARY_VERT_OFFSET_SKIP_RATIO: f32 = 0.25;
 
@@ -155,14 +157,15 @@ impl FaceDetector {
     }
 
     /// Detects faces and head poses, skipping `whenet.onnx` on the primary face when
-    /// `!away_active`, `!popover_open`, no close secondary face is present, and landmarks
-    /// are squarely centered (`|horiz_ratio| < 0.18 && |vert_ratio| < 0.25`).
+    /// `!look_away_enabled`, OR when `!away_active && !popover_open && !has_close_secondary`
+    /// and landmarks are squarely centered (`|horiz_ratio| < 0.18 && |vert_ratio| < 0.25`).
     #[allow(clippy::too_many_arguments)]
     pub fn detect_with_options(
         &mut self,
         rgb: &[u8],
         width: u32,
         height: u32,
+        look_away_enabled: bool,
         away_active: bool,
         popover_open: bool,
         secondary_min_area: f64,
@@ -234,10 +237,32 @@ impl FaceDetector {
             );
         }
 
+        self.scratch_raw
+            .retain(|d| is_plausible_face_px(d.x1, d.y1, d.x2, d.y2, &d.kps));
         nms_into(&mut self.scratch_raw, NMS_IOU_THRESHOLD, &mut self.scratch_kept);
         let src_w = width as f32;
         let src_h = height as f32;
         let frame_area = (src_w * src_h).max(1.0);
+
+        if let Some(pidx) = self
+            .scratch_kept
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let aa = (a.x2 - a.x1) * (a.y2 - a.y1);
+                let ab = (b.x2 - b.x1) * (b.y2 - b.y1);
+                aa.total_cmp(&ab)
+            })
+            .map(|(i, _)| i)
+        {
+            let mut filtered = Vec::with_capacity(self.scratch_kept.len());
+            for (i, &det) in self.scratch_kept.iter().enumerate() {
+                if i == pidx || det.score >= SECONDARY_MIN_CONFIDENCE {
+                    filtered.push(det);
+                }
+            }
+            self.scratch_kept = filtered;
+        }
 
         let primary_idx = self
             .scratch_kept
@@ -267,11 +292,12 @@ impl FaceDetector {
 
             let sample = if Some(idx) == primary_idx {
                 let (horiz_ratio, vert_ratio) = nose_offset_ratios(&det.kps);
-                let need_whenet = away_active
-                    || popover_open
-                    || has_close_secondary
-                    || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
-                    || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO;
+                let need_whenet = look_away_enabled
+                    && (away_active
+                        || popover_open
+                        || has_close_secondary
+                        || horiz_ratio.abs() >= PRIMARY_NOSE_OFFSET_SKIP_RATIO
+                        || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO);
                 if need_whenet {
                     let (yaw, pitch, roll) = run_whenet_pose(
                         &mut self.whenet,
@@ -322,7 +348,7 @@ impl FaceDetector {
         height: u32,
         resting: bool,
     ) -> Result<Vec<DetectedFace>, String> {
-        self.detect_with_options(rgb, width, height, !resting, !resting, 0.018, true)
+        self.detect_with_options(rgb, width, height, true, !resting, !resting, 0.018, true)
     }
 }
 
@@ -748,13 +774,81 @@ fn decode_yunet_stride(
     }
 }
 
+/// Rejects non-face skin blobs (hands, forearms, shadows) using aspect ratio and
+/// invariant 5-keypoint facial anatomy (eye spacing, uprightness, nose/mouth alignment).
+pub fn is_plausible_face_px(x1: f32, y1: f32, x2: f32, y2: f32, kps: &[[f32; 2]; 5]) -> bool {
+    let bw = x2 - x1;
+    let bh = y2 - y1;
+    if bw < 20.0 || bh < 20.0 {
+        return false;
+    }
+    let aspect = bw / bh;
+    if !(0.45..=1.85).contains(&aspect) {
+        return false;
+    }
+
+    let pad_x = bw * 0.15;
+    let pad_y = bh * 0.15;
+    for pt in kps {
+        if !pt[0].is_finite()
+            || !pt[1].is_finite()
+            || pt[0] < x1 - pad_x
+            || pt[0] > x2 + pad_x
+            || pt[1] < y1 - pad_y
+            || pt[1] > y2 + pad_y
+        {
+            return false;
+        }
+    }
+
+    let re = kps[0];
+    let le = kps[1];
+    let nose = kps[2];
+    let rm = kps[3];
+    let lm = kps[4];
+
+    let eye_dx = le[0] - re[0];
+    let eye_dy = le[1] - re[1];
+    let eye_dist = eye_dx.hypot(eye_dy);
+    if eye_dist < bw * 0.15 || eye_dist > bw * 0.78 {
+        return false;
+    }
+    // Eyes must not be inverted horizontally (upside-down landmarks).
+    if eye_dx < -0.35 * eye_dist {
+        return false;
+    }
+
+    let mouth_dist = (lm[0] - rm[0]).hypot(lm[1] - rm[1]);
+    if mouth_dist < bw * 0.12 || mouth_dist > bw * 0.88 {
+        return false;
+    }
+
+    let ux = eye_dx / eye_dist;
+    let uy = eye_dy / eye_dist;
+    let nx = -uy;
+    let ny = ux;
+    let eye_mid = [0.5 * (re[0] + le[0]), 0.5 * (re[1] + le[1])];
+    let mouth_mid = [0.5 * (rm[0] + lm[0]), 0.5 * (rm[1] + lm[1])];
+
+    let mouth_down = (mouth_mid[0] - eye_mid[0]) * nx + (mouth_mid[1] - eye_mid[1]) * ny;
+    if mouth_down < bh * 0.18 {
+        return false;
+    }
+    let nose_down = (nose[0] - eye_mid[0]) * nx + (nose[1] - eye_mid[1]) * ny;
+    if nose_down < -bh * 0.08 || nose_down > mouth_down + bh * 0.08 {
+        return false;
+    }
+
+    true
+}
+
 fn nms_into(boxes: &mut [RawDetection], iou_thresh: f32, kept: &mut Vec<RawDetection>) {
     boxes.sort_by(|a, b| b.score.total_cmp(&a.score));
     kept.clear();
     for &candidate in boxes.iter() {
         let suppressed = kept
             .iter()
-            .any(|other| iou(&candidate, other) > iou_thresh);
+            .any(|other| same_head_overlap(&candidate, other, iou_thresh));
         if !suppressed {
             kept.push(candidate);
             if kept.len() >= 16 {
@@ -771,18 +865,30 @@ fn nms(mut boxes: Vec<RawDetection>, iou_thresh: f32) -> Vec<RawDetection> {
     kept
 }
 
-fn iou(a: &RawDetection, b: &RawDetection) -> f32 {
+fn same_head_overlap(a: &RawDetection, b: &RawDetection, iou_thresh: f32) -> bool {
     let ix1 = a.x1.max(b.x1);
     let iy1 = a.y1.max(b.y1);
     let ix2 = a.x2.min(b.x2);
     let iy2 = a.y2.min(b.y2);
     let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-    if inter <= 0.0 {
-        return 0.0;
+    let area_a = ((a.x2 - a.x1) * (a.y2 - a.y1)).max(1e-6);
+    let area_b = ((b.x2 - b.x1) * (b.y2 - b.y1)).max(1e-6);
+
+    if inter > 0.0 {
+        let iou = inter / (area_a + area_b - inter).max(1e-6);
+        let iom = inter / area_a.min(area_b);
+        if iou > iou_thresh || iom > NMS_IOM_THRESHOLD {
+            return true;
+        }
     }
-    let area_a = (a.x2 - a.x1) * (a.y2 - a.y1);
-    let area_b = (b.x2 - b.x1) * (b.y2 - b.y1);
-    inter / (area_a + area_b - inter).max(1e-6)
+
+    let cx_a = 0.5 * (a.x1 + a.x2);
+    let cy_a = 0.5 * (a.y1 + a.y2);
+    let cx_b = 0.5 * (b.x1 + b.x2);
+    let cy_b = 0.5 * (b.y1 + b.y2);
+    let max_w = (a.x2 - a.x1).max(b.x2 - b.x1);
+    let max_h = (a.y2 - a.y1).max(b.y2 - b.y1);
+    (cx_a - cx_b).abs() < 0.55 * max_w && (cy_a - cy_b).abs() < 0.50 * max_h
 }
 
 pub fn l2_normalize(v: &mut [f32]) {
@@ -1097,5 +1203,96 @@ mod tests {
                 "roll mismatch for ({yaw_deg}, {pitch_deg}, {roll_deg}): got {est_roll}"
             );
         }
+    }
+
+    #[test]
+    fn plausible_face_rejects_hands_inverted_kps_and_extreme_aspect_ratios() {
+        let valid_kps = [
+            [260.0, 200.0],
+            [320.0, 200.0],
+            [290.0, 232.0],
+            [268.0, 268.0],
+            [312.0, 268.0],
+        ];
+        assert!(is_plausible_face_px(220.0, 150.0, 360.0, 320.0, &valid_kps));
+
+        // 35-deg tilted valid face should still pass.
+        let tilted_kps = [
+            [260.0, 190.0],
+            [315.0, 228.0],
+            [274.0, 236.0],
+            [248.0, 256.0],
+            [288.0, 282.0],
+        ];
+        assert!(is_plausible_face_px(220.0, 150.0, 360.0, 320.0, &tilted_kps));
+
+        // Narrow tall forearm/hand box (aspect < 0.45) rejected.
+        assert!(!is_plausible_face_px(220.0, 100.0, 260.0, 320.0, &valid_kps));
+
+        // Wide palm box (aspect > 1.85) rejected.
+        assert!(!is_plausible_face_px(100.0, 200.0, 420.0, 320.0, &valid_kps));
+
+        // Inverted mouth-above-eyes phantom hand landmarks rejected.
+        let inverted_kps = [
+            [260.0, 270.0],
+            [320.0, 270.0],
+            [290.0, 235.0],
+            [268.0, 190.0],
+            [312.0, 190.0],
+        ];
+        assert!(!is_plausible_face_px(220.0, 150.0, 360.0, 320.0, &inverted_kps));
+
+        // Collapsed eye spacing (hand knuckles) rejected.
+        let collapsed_eyes = [
+            [288.0, 200.0],
+            [294.0, 200.0],
+            [290.0, 232.0],
+            [268.0, 268.0],
+            [312.0, 268.0],
+        ];
+        assert!(!is_plausible_face_px(220.0, 150.0, 360.0, 320.0, &collapsed_eyes));
+    }
+
+    #[test]
+    fn nms_suppresses_nested_and_shifted_same_head_boxes() {
+        let kps = [
+            [260.0, 200.0],
+            [320.0, 200.0],
+            [290.0, 232.0],
+            [268.0, 268.0],
+            [312.0, 268.0],
+        ];
+        // Larger head box (140x180) + nested tighter stride-8 turned-face box (80x95):
+        // IoU = 7600 / 25200 = 0.30 (misses old IoU > 0.3 threshold!) but IoM = 1.0!
+        let large_head = RawDetection {
+            x1: 200.0,
+            y1: 140.0,
+            x2: 340.0,
+            y2: 320.0,
+            score: 0.88,
+            kps,
+        };
+        let nested_profile = RawDetection {
+            x1: 230.0,
+            y1: 165.0,
+            x2: 310.0,
+            y2: 260.0,
+            score: 0.72,
+            kps,
+        };
+        let kept_nested = nms(vec![large_head, nested_profile], 0.3);
+        assert_eq!(kept_nested.len(), 1);
+
+        // Two genuinely separate people standing side-by-side stay 2 detections.
+        let second_person = RawDetection {
+            x1: 420.0,
+            y1: 145.0,
+            x2: 540.0,
+            y2: 295.0,
+            score: 0.82,
+            kps,
+        };
+        let kept_two = nms(vec![large_head, second_person], 0.3);
+        assert_eq!(kept_two.len(), 2);
     }
 }

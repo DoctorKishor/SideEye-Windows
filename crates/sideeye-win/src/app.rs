@@ -1289,6 +1289,7 @@ fn spawn_detector_worker(
                                 &frame.rgb,
                                 frame.width,
                                 frame.height,
+                                true,
                                 away_active.load(Ordering::Relaxed),
                                 popover_visible.load(Ordering::Relaxed),
                                 min_area,

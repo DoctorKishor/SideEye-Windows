@@ -107,15 +107,25 @@ Expand **Shoulder-surf sensitivity** beneath *Someone else looks* to customize h
 
 ## Privacy & Architecture
 
-- **100% On-Device AI:** Runs embedded `YuNet` (`320x320` landmark-gated), `WHENet` 3D head pose, and `MobileFaceNet` embeddings strictly on local CPU via ONNX Runtime — zero frames ever touch disk or network.
+- **100% On-Device AI:** Runs embedded `YuNet` (`320x320` landmark-gated), `WHENet` 3D head pose, and `MobileFaceNet` embeddings strictly on local CPU via ONNX Runtime — zero frames ever touch disk or network. See [PRIVACY.md](PRIVACY.md).
 - **Numeric Face Profiles Only:** Enrolled profiles save L2-normalized vectors in `%LOCALAPPDATA%\SideEye\authorized_faces.json` — never photos.
 - **Self-Excluding Capture:** Uses `WDA_EXCLUDEFROMCAPTURE` + DXGI Desktop Duplication so the frosted overlay never feeds back into itself, with zero screen capture work performed when the shield is clear.
+- **Optional Update Check Only:** When enabled, checks GitHub Releases over HTTPS (`WinHTTP`) and verifies SHA-256 checksums (`BCrypt`). Zero telemetry or analytics; toggle off anytime in **Updates**.
 
 | Crate | Purpose |
 |---|---|
 | [`crates/sideeye-core`](crates/sideeye-core) | Deterministic shield engine: 1-Euro & median-3 smoothing, comfort zone + hysteresis, auto-calibration, posture drift, passerby filtering, smootherstep directional mask math |
 | [`crates/sideeye-win`](crates/sideeye-win) | Native Windows 11 app: Media Foundation webcam, embedded ONNX pipeline, D3D11/DirectComposition frosted overlay, resizable dark `egui` UI, tray controller, `WinHTTP` + `BCrypt` updater |
 | [`crates/sideeye-setup`](crates/sideeye-setup) | Dark-mode Windows Setup & Uninstall wizard embedding `sideeye.exe` for **Regular** and **Portable** installs |
+
+---
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(application pending approval; unsigned releases include verifiable `SHA256SUMS.txt` checksums until approved)*.
+
+- **Team Roles:** Author / Committer / Reviewer / Release Approver — [`@DoctorKishor`](https://github.com/DoctorKishor)
+- **Governance & Policies:** [Privacy Policy](PRIVACY.md) &bull; [Security & Signing Policy](SECURITY.md) &bull; [Code of Conduct](CODE_OF_CONDUCT.md) &bull; [Contributing](CONTRIBUTING.md)
 
 ---
 
@@ -141,5 +151,5 @@ Useful development flags for `sideeye.exe`:
 ---
 
 <div align="center">
-  <sub>Inspired by <a href="https://github.com/ishmael07/SideEye">ishmael07/SideEye</a> &bull; Built for Windows 11 &bull; <a href="LICENSE">MIT License</a></sub>
+  <sub>Inspired by <a href="https://github.com/ishmael07/SideEye">ishmael07/SideEye</a> &bull; Built for Windows 11 &bull; <a href="LICENSE">MIT License</a> &bull; <a href="PRIVACY.md">Privacy Policy</a> &bull; <a href="CODE_OF_CONDUCT.md">Code of Conduct</a></sub>
 </div>

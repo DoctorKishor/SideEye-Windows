@@ -1,6 +1,8 @@
 # Contributing to SideEye for Windows
 
-Thanks for contributing! SideEye is MIT-licensed and aims to stay lightweight, 100% offline, and faithful to the privacy principles of [ishmael07/SideEye](https://github.com/ishmael07/SideEye).
+Thanks for contributing! SideEye is MIT-licensed and aims to stay lightweight, privacy-first, and faithful to the design principles of [ishmael07/SideEye](https://github.com/ishmael07/SideEye).
+
+All contributors and maintainers agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Getting Started
 
@@ -17,6 +19,6 @@ Thanks for contributing! SideEye is MIT-licensed and aims to stay lightweight, 1
 ## Guidelines
 
 - Keep `crates/sideeye-core` pure logic with zero OS/UI dependencies and comprehensive deterministic tests.
-- Keep `crates/sideeye-win` strictly offline (no telemetry, auto-updaters, or outbound network calls).
+- Keep `crates/sideeye-win` strictly privacy-preserving: zero telemetry, analytics, crash uploads, or external transmission of camera frames or face embeddings. Keep the optional GitHub Releases update checker read-only, SHA-256 verified, and cleanly disableable via `auto_check_updates`.
 - Preserve `with_arena_allocator(false)` and `with_memory_pattern(false)` on ONNX Runtime sessions so idle RAM remains minimal.
 - Before opening a pull request, confirm `cargo test --workspace` passes with zero failures.

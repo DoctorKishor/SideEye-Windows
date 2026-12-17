@@ -10,10 +10,10 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build_app:
     runs-on: windows-latest
     outputs:
-      artifact_id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+      artifact_id: ${{ steps.upload_app.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -27,30 +27,27 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build release binaries
-        run: |
-          cargo build --release -p sideeye-win
-          cargo build --release -p sideeye-setup
+      - name: Build release binary (sideeye.exe)
+        run: cargo build --release -p sideeye-win
 
-      - name: Stage unsigned binaries
+      - name: Stage unsigned sideeye.exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\sideeye.exe dist\sideeye.exe
-          Copy-Item target\release\sideeye-setup.exe dist\sideeye-setup.exe
+          New-Item -ItemType Directory -Force -Path dist-app | Out-Null
+          Copy-Item target\release\sideeye.exe dist-app\sideeye.exe
 
-      - name: Upload unsigned artifact for SignPath
-        id: upload_unsigned
+      - name: Upload unsigned sideeye.exe for SignPath
+        id: upload_app
         uses: actions/upload-artifact@v4
         with:
-          name: sideeye-unsigned
-          path: dist/
+          name: sideeye-app-unsigned
+          path: dist-app/
 
-  sign_and_publish:
-    needs: build
+  sign_app:
+    needs: build_app
     runs-on: windows-latest
     steps:
-      - name: Sign via SignPath Foundation (when configured)
+      - name: Sign sideeye.exe via SignPath Foundation (when configured)
         if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v3
         with:
@@ -58,20 +55,95 @@ jobs:
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ needs.build.outputs.artifact_id }}
+          github-artifact-id: ${{ needs.build_app.outputs.artifact_id }}
           wait-for-completion: true
-          output-artifact-directory: release-assets
+          output-artifact-directory: ready-app
 
-      - name: Download unsigned artifact (fallback before SignPath is enabled)
+      - name: Download unsigned sideeye.exe (fallback before SignPath is enabled)
         if: ${{ vars.SIGNPATH_PROJECT_SLUG == '' || vars.SIGNPATH_ORGANIZATION_ID == '' }}
         uses: actions/download-artifact@v4
         with:
-          name: sideeye-unsigned
-          path: release-assets
+          name: sideeye-app-unsigned
+          path: ready-app
 
-      - name: Generate SHA-256 checksums
+      - name: Stage ready sideeye.exe for installer embedding & release
+        uses: actions/upload-artifact@v4
+        with:
+          name: sideeye-exe-ready
+          path: ready-app/sideeye.exe
+
+  build_setup:
+    needs: sign_app
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload_setup.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download ready sideeye.exe to embed in setup
+        uses: actions/download-artifact@v4
+        with:
+          name: sideeye-exe-ready
+          path: ready-app
+
+      - name: Build setup wizard (sideeye-setup.exe)
+        env:
+          SIDEEYE_BIN_PATH: ${{ github.workspace }}\ready-app\sideeye.exe
+        run: cargo build --release -p sideeye-setup
+
+      - name: Stage unsigned sideeye-setup.exe
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist-setup | Out-Null
+          Copy-Item target\release\sideeye-setup.exe dist-setup\sideeye-setup.exe
+
+      - name: Upload unsigned sideeye-setup.exe for SignPath
+        id: upload_setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: sideeye-setup-unsigned
+          path: dist-setup/
+
+  sign_and_publish:
+    needs: [sign_app, build_setup]
+    runs-on: windows-latest
+    steps:
+      - name: Download ready sideeye.exe
+        uses: actions/download-artifact@v4
+        with:
+          name: sideeye-exe-ready
+          path: release-assets
+
+      - name: Sign sideeye-setup.exe via SignPath Foundation (when configured)
+        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build_setup.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-setup
+
+      - name: Download unsigned sideeye-setup.exe (fallback before SignPath is enabled)
+        if: ${{ vars.SIGNPATH_PROJECT_SLUG == '' || vars.SIGNPATH_ORGANIZATION_ID == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: sideeye-setup-unsigned
+          path: signed-setup
+
+      - name: Collect setup binary and generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          Copy-Item signed-setup\sideeye-setup.exe release-assets\sideeye-setup.exe
           @("sideeye.exe", "sideeye-setup.exe") | ForEach-Object {
             $name = $_
             $hash = (Get-FileHash "release-assets\$name" -Algorithm SHA256).Hash.ToLowerInvariant()

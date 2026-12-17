@@ -9,6 +9,15 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_manifest_file("app.manifest");
     res.set_icon("assets/sideeye.ico");
+    res.set("ProductName", "SideEye for Windows");
+    res.set(
+        "FileDescription",
+        "SideEye for Windows \u{2014} Local AI Screen Privacy",
+    );
+    res.set("CompanyName", "SideEye-Windows Contributors");
+    res.set("LegalCopyright", "Copyright (c) 2026 SideEye-Windows contributors");
+    res.set("OriginalFilename", "sideeye.exe");
+    res.set("InternalName", "sideeye");
     if let Err(e) = res.compile() {
         println!("cargo:warning=winresource skipped: {e}");
     }

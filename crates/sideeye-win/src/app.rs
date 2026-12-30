@@ -33,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::camera::{CameraCadence, CameraCapture, CameraEvent, CameraStatus};
-use crate::detector::{l2_normalize, DetectedFace, FaceDetector};
+use crate::detector::{
+    is_face_occluded_or_distorted, kps_eye_roll_deg, l2_normalize, DetectedFace, FaceDetector,
+};
 use crate::hotkeys::{HotKeys, HOTKEY_PAUSE_ID, HOTKEY_RECENTER_ID, HOTKEY_UNLOCK_ID};
 use crate::overlay::ShieldOverlayController;
 use crate::settings::{
@@ -61,19 +63,23 @@ const OVERLAY_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const POPOVER_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 const POPOVER_BATTERY_INTERVAL: Duration = Duration::from_nanos(66_666_667);
 /// Normal periodic embedding refresh while a face stays present.
-const EMBED_REFRESH_SECS: f64 = 1.5;
-/// Faster recheck interval while verifying a consecutive mismatch streak (~1.2s for 3 strikes).
-const MISMATCH_RECHECK_SECS: f64 = 0.4;
+const EMBED_REFRESH_SECS: f64 = 2.5;
+/// Recheck interval while verifying a consecutive mismatch streak.
+const MISMATCH_RECHECK_SECS: f64 = 0.5;
 /// Minimum interval between enrollment samples (~0.10s per angle sample).
 const ENROLL_SAMPLE_INTERVAL_SECS: f64 = 0.10;
 const FACE_ID_CENTER_SAMPLES: usize = 3;
 const FACE_ID_SECTORS: usize = 60;
 const FACE_ID_COMPLETE_MASK: u64 = (1u64 << FACE_ID_SECTORS) - 1;
 const FACE_ID_SWEEP_RADIUS_DEG: f32 = 10.5;
-const FACE_ID_FRONTAL_YAW_LIMIT: f64 = 32.0;
-const FACE_ID_FRONTAL_PITCH_LIMIT: f64 = 26.0;
-const SESSION_VERIFY_GRACE_SECS: f64 = 1.5;
-const MISMATCH_LOCK_STRIKES: u8 = 3;
+const FACE_ID_FRONTAL_YAW_LIMIT: f64 = 28.0;
+const FACE_ID_FRONTAL_PITCH_LIMIT: f64 = 24.0;
+const FACE_ID_FRONTAL_ROLL_LIMIT: f64 = 22.0;
+const FACE_ID_EYE_ROLL_LIMIT: f64 = 20.0;
+const SESSION_VERIFY_GRACE_SECS: f64 = 6.0;
+const MISMATCH_LOCK_STRIKES_UNVERIFIED: u8 = 3;
+const MISMATCH_LOCK_STRIKES_VERIFIED: u8 = 5;
+const VERIFIED_BORDERLINE_MARGIN: f32 = 0.08;
 const DUPLICATE_ENROLL_SIMILARITY: f32 = 0.75;
 const ENROLL_NOTICE_SECS: f64 = 4.0;
 
@@ -110,6 +116,7 @@ struct WorkerFlags {
     enrolling: Arc<AtomicBool>,
     force_embed: Arc<AtomicBool>,
     mismatch_active: Arc<AtomicBool>,
+    primary_verified: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
     away_active: Arc<AtomicBool>,
     battery_saver: Arc<AtomicBool>,
@@ -276,6 +283,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         &settings.hotkey_unlock.label,
     )?;
     let mut popover = PopoverWindow::new(start_instant)?;
+    popover.set_initial_theme(settings.theme_mode);
     popover.set_battery_saver_active(active_power == PowerProfile::BatterySaver);
     if open_popover {
         popover.show();
@@ -284,19 +292,21 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
 
     let (mut camera, cam_rx) = CameraCapture::new(start_instant);
     camera.set_battery_saver(active_power == PowerProfile::BatterySaver);
+    let initial_auth_active = settings.authorized_faces_only && !enrolled_faces.is_empty();
     camera.set_subsample_half(!popover.is_visible());
+    camera.set_capture_raw(initial_auth_active && !popover.is_visible());
     let buffer_pool = camera.buffer_pool();
+    let raw_buffer_pool = camera.raw_buffer_pool();
     let wake_event = WakeEvent::new().map(Arc::new);
     let flags = WorkerFlags {
         cadence: camera.cadence_flag(),
         popover_visible: Arc::new(AtomicBool::new(popover.is_visible())),
         look_away_enabled: Arc::new(AtomicBool::new(settings.look_away_enabled)),
-        auth_enabled: Arc::new(AtomicBool::new(
-            settings.authorized_faces_only && !enrolled_faces.is_empty(),
-        )),
+        auth_enabled: Arc::new(AtomicBool::new(initial_auth_active)),
         enrolling: Arc::new(AtomicBool::new(false)),
         force_embed: Arc::new(AtomicBool::new(false)),
         mismatch_active: Arc::new(AtomicBool::new(false)),
+        primary_verified: Arc::new(AtomicBool::new(false)),
         check_intruder_auth: Arc::new(AtomicBool::new(settings.intruder_enabled)),
         away_active: Arc::new(AtomicBool::new(false)),
         battery_saver: Arc::new(AtomicBool::new(active_power == PowerProfile::BatterySaver)),
@@ -314,11 +324,13 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
         Arc::clone(&flags.enrolling),
         Arc::clone(&flags.force_embed),
         Arc::clone(&flags.mismatch_active),
+        Arc::clone(&flags.primary_verified),
         Arc::clone(&flags.check_intruder_auth),
         Arc::clone(&flags.away_active),
         Arc::clone(&flags.battery_saver),
         Arc::clone(&flags.secondary_min_area_bits),
         Arc::clone(&buffer_pool),
+        Arc::clone(&raw_buffer_pool),
         wake_event.as_ref().map(Arc::clone),
     );
     if !demo && settings.needs_camera(popover.is_visible()) {
@@ -607,6 +619,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                             tray.set_authorized_faces_checked(true);
                             start_enrollment(&enrolled_faces, &mut enrollment, &flags);
                             camera.set_subsample_half(false);
+                            camera.set_capture_raw(false);
                             overlay.set_target(0.0, ShieldReason::None, None);
                             current_output = ShieldOutput::CLEAR;
                             if !popover.is_visible() {
@@ -702,9 +715,15 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 }
                                 flags.enrolling.store(false, Ordering::Relaxed);
                                 camera.set_subsample_half(!popover.is_visible());
+                                camera.set_capture_raw(
+                                    settings.authorized_faces_only
+                                        && !enrolled_faces.is_empty()
+                                        && !popover.is_visible(),
+                                );
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
                                 primary_verified_in_session = true;
+                                flags.primary_verified.store(true, Ordering::Relaxed);
                                 last_primary_seen_time = Some(time_secs);
                                 flags.mismatch_active.store(false, Ordering::Relaxed);
                                 flags
@@ -733,6 +752,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                         .unwrap_or(true)
                                     {
                                         primary_verified_in_session = false;
+                                        flags.primary_verified.store(false, Ordering::Relaxed);
                                     }
                                     flags.mismatch_active.store(false, Ordering::Relaxed);
                                     engine.set_unauthorized_primary(false);
@@ -761,21 +781,42 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                         }
 
                                         if let Some(pidx) = primary_idx {
-                                            match auth_tags.get(pidx) {
+                                            match auth_tags.get(pidx).cloned() {
                                                 Some(FaceAuthTag::Authorized { .. }) => {
                                                     primary_verified_in_session = true;
+                                                    flags
+                                                        .primary_verified
+                                                        .store(true, Ordering::Relaxed);
                                                     mismatch_streak = 0;
                                                     flags
                                                         .mismatch_active
                                                         .store(false, Ordering::Relaxed);
                                                 }
-                                                Some(FaceAuthTag::Unknown { .. }) => {
-                                                    if should_pause_mismatch_for_angle(
+                                                Some(FaceAuthTag::Unknown { score }) => {
+                                                    let eye_roll = kps_eye_roll_deg(
+                                                        &faces[pidx].kps_norm,
+                                                        width,
+                                                        height,
+                                                    );
+                                                    let occluded = is_face_occluded_or_distorted(
+                                                        faces[pidx].box_norm,
+                                                        &faces[pidx].kps_norm,
+                                                        width,
+                                                        height,
+                                                    );
+                                                    if should_pause_primary_mismatch(
                                                         primary_verified_in_session,
+                                                        score,
+                                                        settings.face_similarity_threshold,
                                                         &faces[pidx].sample,
                                                         engine.center,
+                                                        eye_roll,
+                                                        occluded,
                                                     ) {
                                                         auth_tags[pidx] = FaceAuthTag::Unchecked;
+                                                        flags
+                                                            .mismatch_active
+                                                            .store(false, Ordering::Relaxed);
                                                     } else {
                                                         mismatch_streak =
                                                             mismatch_streak.saturating_add(1);
@@ -813,8 +854,10 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                     } else if auth_tags.len() != faces.len() {
                                         auth_tags.resize(faces.len(), FaceAuthTag::Unchecked);
                                     }
+                                    let required_strikes =
+                                        required_mismatch_strikes(primary_verified_in_session);
                                     engine.set_unauthorized_primary(
-                                        mismatch_streak >= MISMATCH_LOCK_STRIKES,
+                                        mismatch_streak >= required_strikes,
                                     );
                                 }
                             } else {
@@ -822,6 +865,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                                 mismatch_streak = 0;
                                 last_secondary_unauthorized = false;
                                 primary_verified_in_session = false;
+                                flags.primary_verified.store(false, Ordering::Relaxed);
                                 last_primary_seen_time = None;
                                 flags.mismatch_active.store(false, Ordering::Relaxed);
                                 engine.set_unauthorized_primary(false);
@@ -1017,7 +1061,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                     };
                     let auth_locked = settings.authorized_faces_only
                         && !enrolled_faces.is_empty()
-                        && mismatch_streak >= MISMATCH_LOCK_STRIKES;
+                        && mismatch_streak >= required_mismatch_strikes(primary_verified_in_session);
 
                     if let Some((_, at)) = &enroll_notice {
                         if at.elapsed().as_secs_f64() >= ENROLL_NOTICE_SECS {
@@ -1193,6 +1237,7 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         } else if enrolled_faces.is_empty() {
                             start_enrollment(&enrolled_faces, &mut enrollment, &flags);
                             camera.set_subsample_half(false);
+                            camera.set_capture_raw(false);
                             overlay.set_target(0.0, ShieldReason::None, None);
                             current_output = ShieldOutput::CLEAR;
                         } else {
@@ -1211,6 +1256,11 @@ pub fn run_app(demo: bool, log_enabled: bool, open_popover: bool) -> Result<(), 
                         enrollment = None;
                         flags.enrolling.store(false, Ordering::Relaxed);
                         camera.set_subsample_half(!popover.is_visible());
+                        camera.set_capture_raw(
+                            settings.authorized_faces_only
+                                && !enrolled_faces.is_empty()
+                                && !popover.is_visible(),
+                        );
                         if settings.authorized_faces_only && enrolled_faces.is_empty() {
                             settings.authorized_faces_only = false;
                             settings.save();
@@ -1487,7 +1537,15 @@ fn should_revert_empty_auth(
     settings.authorized_faces_only && enrolled_faces.is_empty() && enrollment.is_none()
 }
 
-/// Pauses mismatch strikes for steep profile turns once the primary face is verified in the session.
+pub(crate) fn required_mismatch_strikes(primary_verified_in_session: bool) -> u8 {
+    if primary_verified_in_session {
+        MISMATCH_LOCK_STRIKES_VERIFIED
+    } else {
+        MISMATCH_LOCK_STRIKES_UNVERIFIED
+    }
+}
+
+/// Pauses mismatch strikes for head turns or shoulder tilts once the primary face is verified.
 pub(crate) fn should_pause_mismatch_for_angle(
     primary_verified_in_session: bool,
     sample: &FaceSample,
@@ -1501,8 +1559,35 @@ pub(crate) fn should_pause_mismatch_for_angle(
     let rel_pitch = (sample.pitch - cp).abs();
     rel_yaw > FACE_ID_FRONTAL_YAW_LIMIT
         || rel_pitch > FACE_ID_FRONTAL_PITCH_LIMIT
-        || sample.yaw.abs() > 36.0
-        || sample.pitch.abs() > 30.0
+        || sample.yaw.abs() > 32.0
+        || sample.pitch.abs() > 26.0
+        || sample.roll.abs() > FACE_ID_FRONTAL_ROLL_LIMIT
+}
+
+/// Decides whether a sub-threshold primary embedding should be paused instead of counting
+/// as a stranger strike (protects verified owners during water sips, chin rests, head tilts,
+/// and brief borderline lighting dips without shielding unverified strangers).
+pub(crate) fn should_pause_primary_mismatch(
+    primary_verified_in_session: bool,
+    score: f32,
+    threshold: f32,
+    sample: &FaceSample,
+    center: Option<HeadPose>,
+    eye_roll_deg: f64,
+    occluded_or_distorted: bool,
+) -> bool {
+    if !primary_verified_in_session {
+        return false;
+    }
+    if occluded_or_distorted {
+        return true;
+    }
+    if should_pause_mismatch_for_angle(true, sample, center)
+        || eye_roll_deg.abs() > FACE_ID_EYE_ROLL_LIMIT
+    {
+        return true;
+    }
+    score >= (threshold - VERIFIED_BORDERLINE_MARGIN)
 }
 
 fn average_normalized(samples: &[Vec<f32>]) -> Option<Vec<f32>> {
@@ -1701,6 +1786,7 @@ fn perform_emergency_unlock(
     flags.enrolling.store(false, Ordering::Relaxed);
     flags.auth_enabled.store(false, Ordering::Relaxed);
     flags.mismatch_active.store(false, Ordering::Relaxed);
+    flags.primary_verified.store(false, Ordering::Relaxed);
     *mismatch_streak = 0;
     *last_secondary_unauthorized = false;
     auth_tags.clear();
@@ -1734,16 +1820,15 @@ fn apply_active_state(
     engine.config.monitor_span = overlay.monitor_span();
     overlay.max_radius = settings.blur_strength;
     let is_battery = active_power == PowerProfile::BatterySaver;
+    let auth_active = settings.authorized_faces_only && !enrolled_faces.is_empty();
     camera.set_battery_saver(is_battery);
     camera.set_subsample_half(!popover_visible && !enrolling);
+    camera.set_capture_raw(auth_active && !popover_visible && !enrolling);
     flags.battery_saver.store(is_battery, Ordering::Relaxed);
     flags
         .look_away_enabled
         .store(settings.look_away_enabled, Ordering::Relaxed);
-    flags.auth_enabled.store(
-        settings.authorized_faces_only && !enrolled_faces.is_empty(),
-        Ordering::Relaxed,
-    );
+    flags.auth_enabled.store(auth_active, Ordering::Relaxed);
     flags
         .check_intruder_auth
         .store(settings.intruder_enabled, Ordering::Relaxed);
@@ -1785,11 +1870,13 @@ fn spawn_detector_worker(
     enrolling: Arc<AtomicBool>,
     force_embed: Arc<AtomicBool>,
     mismatch_active: Arc<AtomicBool>,
+    primary_verified: Arc<AtomicBool>,
     check_intruder_auth: Arc<AtomicBool>,
     away_active: Arc<AtomicBool>,
     battery_saver: Arc<AtomicBool>,
     secondary_min_area_bits: Arc<AtomicU32>,
     buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    raw_buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     wake_event: Option<Arc<WakeEvent>>,
 ) -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::sync_channel(4);
@@ -1824,7 +1911,7 @@ fn spawn_detector_worker(
                         let is_enrolling = enrolling.load(Ordering::Relaxed);
                         let is_auth = auth_enabled.load(Ordering::Relaxed);
                         let min_area = f32::from_bits(secondary_min_area_bits.load(Ordering::Relaxed)) as f64;
-                        let faces = if let Some(det) = detector.as_mut() {
+                        let mut faces = if let Some(det) = detector.as_mut() {
                             if !is_auth && !is_enrolling && det.has_embedder_loaded() {
                                 det.unload_embedder();
                             }
@@ -1871,6 +1958,13 @@ fn spawn_detector_worker(
 
                         let mut embeddings = Vec::new();
                         if auth_enabled.load(Ordering::Relaxed) && !faces.is_empty() {
+                            let is_verified = primary_verified.load(Ordering::Relaxed);
+                            let in_mismatch = mismatch_active.load(Ordering::Relaxed);
+                            let (shift_c, shift_w) = if is_verified && !in_mismatch {
+                                (0.14, 0.10)
+                            } else {
+                                (0.08, 0.06)
+                            };
                             let cur_box = primary_idx.map(|i| faces[i].box_norm);
                             let box_shifted = match (prev_primary_box, cur_box) {
                                 (Some(a), Some(b)) => {
@@ -1878,14 +1972,14 @@ fn spawn_detector_worker(
                                     let cy_a = a[1] + a[3] * 0.5;
                                     let cx_b = b[0] + b[2] * 0.5;
                                     let cy_b = b[1] + b[3] * 0.5;
-                                    (cx_a - cx_b).abs() > 0.08
-                                        || (cy_a - cy_b).abs() > 0.08
-                                        || (a[2] - b[2]).abs() > 0.06
+                                    (cx_a - cx_b).abs() > shift_c
+                                        || (cy_a - cy_b).abs() > shift_c
+                                        || (a[2] - b[2]).abs() > shift_w
                                 }
                                 _ => true,
                             };
 
-                            let interval = if mismatch_active.load(Ordering::Relaxed) {
+                            let interval = if in_mismatch {
                                 MISMATCH_RECHECK_SECS
                             } else {
                                 EMBED_REFRESH_SECS
@@ -1900,16 +1994,54 @@ fn spawn_detector_worker(
                                 embeddings.resize(faces.len(), None);
                                 let check_all = check_intruder_auth.load(Ordering::Relaxed);
                                 if let Some(det) = detector.as_mut() {
-                                    for (i, face) in faces.iter().enumerate() {
+                                    for (i, face) in faces.iter_mut().enumerate() {
                                         if Some(i) == primary_idx || check_all {
-                                            embeddings[i] = det
-                                                .embed_face(
-                                                    &frame.rgb,
-                                                    frame.width,
-                                                    frame.height,
-                                                    &face.kps_norm,
-                                                )
-                                                .ok();
+                                            embeddings[i] = match frame.raw.as_ref() {
+                                                Some(raw) => det
+                                                    .embed_face_from_raw(raw, &face.kps_norm)
+                                                    .or_else(|_| {
+                                                        det.embed_face(
+                                                            &frame.rgb,
+                                                            frame.width,
+                                                            frame.height,
+                                                            &face.kps_norm,
+                                                        )
+                                                    })
+                                                    .ok(),
+                                                None => det
+                                                    .embed_face(
+                                                        &frame.rgb,
+                                                        frame.width,
+                                                        frame.height,
+                                                        &face.kps_norm,
+                                                    )
+                                                    .ok(),
+                                            };
+                                            // Populate real yaw/pitch/roll on demand while rechecking
+                                            // a suspected mismatch so head turns/tilts pause strikes.
+                                            if in_mismatch
+                                                && Some(i) == primary_idx
+                                                && face.sample.yaw == 0.0
+                                                && face.sample.pitch == 0.0
+                                                && face.sample.roll == 0.0
+                                            {
+                                                if let Some((yaw, pitch, roll)) = det
+                                                    .estimate_pose_for_face(
+                                                        &frame.rgb,
+                                                        frame.width,
+                                                        frame.height,
+                                                        face.box_norm,
+                                                        &face.kps_norm,
+                                                    )
+                                                {
+                                                    face.sample = FaceSample::new(
+                                                        yaw,
+                                                        pitch,
+                                                        face.sample.area,
+                                                    )
+                                                    .with_roll(roll);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1917,6 +2049,15 @@ fn spawn_detector_worker(
                             prev_primary_box = cur_box;
                         } else {
                             prev_primary_box = None;
+                        }
+                        if let Some(raw) = frame.raw {
+                            if auth_enabled.load(Ordering::Relaxed) {
+                                if let Ok(mut pool) = raw_buffer_pool.try_lock() {
+                                    if pool.is_empty() {
+                                        pool.push(raw.data);
+                                    }
+                                }
+                            }
                         }
                         prev_face_count = faces.len();
 
@@ -2249,9 +2390,25 @@ mod tests {
     fn angle_aware_auth_pauses_strikes_after_session_verification() {
         let front = FaceSample::new(4.0, 2.0, 0.10);
         let steep = FaceSample::new(46.0, 3.0, 0.10);
+        let tilted = FaceSample::new(2.0, 2.0, 0.10).with_roll(26.0);
         assert!(!should_pause_mismatch_for_angle(false, &steep, None));
         assert!(!should_pause_mismatch_for_angle(true, &front, None));
         assert!(should_pause_mismatch_for_angle(true, &steep, None));
+        assert!(should_pause_mismatch_for_angle(true, &tilted, None));
+
+        // Unverified cold-start: always strict even on borderline or occluded faces.
+        assert!(!should_pause_primary_mismatch(false, 0.34, 0.36, &front, None, 0.0, false));
+        assert!(!should_pause_primary_mismatch(false, 0.15, 0.36, &front, None, 0.0, true));
+        assert_eq!(required_mismatch_strikes(false), 3);
+        assert_eq!(required_mismatch_strikes(true), 5);
+
+        // Verified owner: paused for occlusion (water/palm), eye roll tilt, and borderline dips.
+        assert!(should_pause_primary_mismatch(true, 0.12, 0.36, &front, None, 0.0, true));
+        assert!(should_pause_primary_mismatch(true, 0.20, 0.36, &front, None, 24.0, false));
+        assert!(should_pause_primary_mismatch(true, 0.31, 0.36, &front, None, 0.0, false));
+
+        // Verified owner replaced by a clear unobstructed frontal stranger -> counts strike!
+        assert!(!should_pause_primary_mismatch(true, 0.18, 0.36, &front, None, 2.0, false));
     }
 
     #[test]

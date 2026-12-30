@@ -50,16 +50,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::camera::CameraStatus;
 use crate::detector::DetectedFace;
 use crate::settings::{
-    EnrolledFace, HotkeyBinding, Settings, MOD_FLAG_ALT, MOD_FLAG_CTRL, MOD_FLAG_SHIFT,
-    MOD_FLAG_WIN,
+    system_uses_light_theme, EnrolledFace, HotkeyBinding, Settings, ThemeMode, MOD_FLAG_ALT,
+    MOD_FLAG_CTRL, MOD_FLAG_SHIFT, MOD_FLAG_WIN,
 };
+use crate::ui::theme::{self, ThemePalette};
 use crate::updater::{ReleaseInfo, CURRENT_VERSION, RELEASES_PAGE_URL};
 
 const DEFAULT_LOGICAL_WIDTH: f32 = 360.0;
@@ -177,6 +178,7 @@ struct SharedInput {
     minimized: bool,
     closed_requested: bool,
     resizing_modal: bool,
+    system_theme_changed: bool,
     client_cursor: egui::CursorIcon,
     live_redraw_ptr: Option<*mut PopoverWindow>,
 }
@@ -206,6 +208,8 @@ pub struct PopoverWindow {
     camera_tex: Option<TextureHandle>,
     battery_saver_active: bool,
     last_blur_exclusion: Option<bool>,
+    system_light_theme: bool,
+    active_palette: &'static ThemePalette,
 }
 
 impl Drop for PopoverWindow {
@@ -233,9 +237,12 @@ impl PopoverWindow {
             create_d3d_for_hwnd(hwnd, phys_w, phys_h)?;
         let renderer =
             Renderer::new(&device).map_err(|e| format!("egui-directx11 Renderer::new: {e}"))?;
+        let system_light_theme = system_uses_light_theme();
+        let active_palette = ThemePalette::resolve(ThemeMode::System, system_light_theme);
         let egui_ctx = Context::default();
         egui_ctx.set_pixels_per_point(dpi_scale);
-        configure_dark_theme(&egui_ctx);
+        theme::load_system_fonts(&egui_ctx);
+        theme::configure_theme(&egui_ctx, active_palette);
         let brand_tex = egui_ctx.load_texture(
             "brand_logo",
             ColorImage::from_rgba_unmultiplied([64, 64], BRAND_64_RGBA),
@@ -267,9 +274,39 @@ impl PopoverWindow {
             camera_tex: None,
             battery_saver_active: false,
             last_blur_exclusion: None,
+            system_light_theme,
+            active_palette,
         };
+        pop.apply_dwm_theme();
         pop.present_clear_dark();
         Ok(pop)
+    }
+
+    pub fn set_initial_theme(&mut self, mode: ThemeMode) {
+        self.system_light_theme = system_uses_light_theme();
+        self.sync_theme(mode);
+        self.present_clear_dark();
+    }
+
+    fn sync_theme(&mut self, mode: ThemeMode) {
+        let next = ThemePalette::resolve(mode, self.system_light_theme);
+        if next.is_dark != self.active_palette.is_dark {
+            self.active_palette = next;
+            theme::configure_theme(&self.egui_ctx, next);
+            self.apply_dwm_theme();
+        }
+    }
+
+    fn apply_dwm_theme(&self) {
+        let dark: i32 = if self.active_palette.is_dark { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
     }
 
     pub fn set_battery_saver_active(&mut self, active: bool) {
@@ -307,7 +344,11 @@ impl PopoverWindow {
 
     pub fn has_pending_input(&self) -> bool {
         let s = self.shared.borrow();
-        !s.events.is_empty() || !s.raw_keys.is_empty() || s.resized.is_some() || s.closed_requested
+        !s.events.is_empty()
+            || !s.raw_keys.is_empty()
+            || s.resized.is_some()
+            || s.closed_requested
+            || s.system_theme_changed
     }
 
     pub fn toggle(&mut self) {
@@ -619,21 +660,34 @@ impl PopoverWindow {
             update_state: update_state.clone(),
             battery_saver_active: self.battery_saver_active,
         });
-        let inner_w = (self.current_logical_width - 28.0).max(260.0);
+        let sys_theme_changed = {
+            let mut s = self.shared.borrow_mut();
+            let ch = s.system_theme_changed;
+            s.system_theme_changed = false;
+            ch
+        };
+        if sys_theme_changed {
+            self.system_light_theme = system_uses_light_theme();
+        }
+        self.sync_theme(settings.theme_mode);
+
+        let inner_w = (self.current_logical_width - 24.0).max(260.0);
         let battery_saver_active = self.battery_saver_active;
+        let pal = self.active_palette;
 
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(28, 28, 30))
-                        .inner_margin(egui::Margin::same(14)),
+                        .fill(pal.bg_canvas)
+                        .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(inner_w);
                         actions = draw_popover_ui_with_power(
                             ui,
+                            pal,
                             settings,
                             output,
                             faces,
@@ -652,6 +706,9 @@ impl PopoverWindow {
                     });
                 });
         });
+
+        // Apply immediately if user clicked Light / Dark / System this frame.
+        self.sync_theme(settings.theme_mode);
 
         if recorded_hotkey_changed {
             actions.hotkeys_changed = true;
@@ -681,8 +738,8 @@ impl PopoverWindow {
     fn present_clear_dark(&self) {
         if let Some(rtv) = self.rtv.as_ref() {
             unsafe {
-                let clear = [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0];
-                self.context.ClearRenderTargetView(rtv, &clear);
+                self.context
+                    .ClearRenderTargetView(rtv, &self.active_palette.clear_rgba);
                 let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             }
         }
@@ -694,8 +751,8 @@ impl PopoverWindow {
 
         if let Some(rtv) = self.rtv.as_ref() {
             unsafe {
-                let clear = [28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0];
-                self.context.ClearRenderTargetView(rtv, &clear);
+                self.context
+                    .ClearRenderTargetView(rtv, &self.active_palette.clear_rgba);
                 let _ = self.renderer.render(
                     &self.context,
                     rtv,
@@ -719,7 +776,7 @@ impl PopoverWindow {
         let mut recording = self.recording_hotkey;
         let brand_tex_id = Some(self.brand_tex.id());
         let cam_tex_id = self.camera_tex.as_ref().map(|t| t.id());
-        let inner_w = (self.current_logical_width - 28.0).max(260.0);
+        let inner_w = (self.current_logical_width - 24.0).max(260.0);
 
         self.egui_ctx.set_pixels_per_point(self.dpi_scale);
         let mut raw_input = RawInput {
@@ -736,18 +793,20 @@ impl PopoverWindow {
             .or_default()
             .native_pixels_per_point = Some(self.dpi_scale);
 
+        let pal = self.active_palette;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(28, 28, 30))
-                        .inner_margin(egui::Margin::same(14)),
+                        .fill(pal.bg_canvas)
+                        .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(inner_w);
                         let _ = draw_popover_ui_with_power(
                             ui,
+                            pal,
                             &mut snap.settings,
                             &snap.output,
                             &snap.faces,
@@ -793,6 +852,7 @@ fn draw_popover_ui(
 ) -> PopoverActions {
     draw_popover_ui_with_power(
         ui,
+        &ThemePalette::LIGHT,
         settings,
         output,
         faces,
@@ -813,6 +873,7 @@ fn draw_popover_ui(
 #[allow(clippy::too_many_arguments)]
 fn draw_popover_ui_with_power(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     settings: &mut Settings,
     output: &ShieldOutput,
     faces: &[DetectedFace],
@@ -829,392 +890,413 @@ fn draw_popover_ui_with_power(
     battery_saver_active: bool,
 ) -> PopoverActions {
     let mut actions = PopoverActions::default();
-    ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
+    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-    // 1. Header
-    ui.horizontal(|ui| {
-        draw_brand_header_icon(ui, brand_tex_id, settings.enabled, output.reason);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.horizontal(|ui| {
+    // 1. Header card
+    theme::card(ui, pal, |ui| {
+        ui.horizontal(|ui| {
+            draw_brand_header_icon(ui, pal, brand_tex_id, settings.enabled, output.reason);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("SideEye")
+                            .size(14.5)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    if battery_saver_active {
+                        theme::status_pill(ui, "Battery Saver", pal.warn, pal.warn_dim);
+                    } else if !settings.enabled {
+                        theme::status_pill(ui, "Paused", pal.text_secondary, pal.bg_control);
+                    } else if auth_locked || output.reason == ShieldReason::Intruder {
+                        theme::status_pill(ui, "Shielded", pal.danger, pal.danger_dim);
+                    } else if output.reason != ShieldReason::None {
+                        theme::status_pill(ui, "Shielded", pal.warn, pal.warn_dim);
+                    } else {
+                        theme::status_pill(ui, "Active", pal.accent, pal.accent_dim);
+                    }
+                });
                 ui.label(
-                    RichText::new("SideEye")
-                        .size(15.0)
-                        .strong()
-                        .color(Color32::WHITE),
+                    RichText::new(status_text(settings.enabled, camera_status, output, auth_locked))
+                        .size(10.5)
+                        .color(pal.text_secondary),
                 );
-                if battery_saver_active {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(56, 48, 22))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Battery Saver")
-                                    .size(9.5)
-                                    .color(Color32::from_rgb(255, 204, 77)),
-                            );
-                        });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::toggle_switch(ui, pal, &mut settings.enabled) {
+                    actions.settings_changed = true;
                 }
             });
-            ui.label(
-                RichText::new(status_text(settings.enabled, camera_status, output, auth_locked))
-                    .size(11.0)
-                    .color(Color32::from_rgb(165, 165, 172)),
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if toggle_switch(ui, &mut settings.enabled) {
-                actions.settings_changed = true;
-            }
         });
     });
 
-    draw_update_banner(ui, update_state, &mut actions);
+    draw_update_banner(ui, pal, update_state, &mut actions);
 
-    // 2. Camera preview or denied state
+    // 2. Camera preview & yaw gauge card
     if matches!(camera_status, CameraStatus::Unavailable(_)) && settings.enabled {
         let msg = match camera_status {
             CameraStatus::Unavailable(m) => m.as_str(),
             _ => "",
         };
-        egui::Frame::new()
-            .fill(Color32::from_rgb(38, 38, 42))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(288.0, 120.0));
-                ui.label(
-                    RichText::new("SideEye needs the camera")
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Face tracking runs locally on this PC. ({msg})"
-                    ))
-                    .size(11.0)
-                    .color(Color32::from_rgb(174, 174, 180)),
-                );
-                if ui.button("Open Camera Settings").clicked() {
-                    open_camera_privacy_settings();
-                }
-            });
+        theme::card(ui, pal, |ui| {
+            ui.set_min_height(110.0);
+            ui.label(
+                RichText::new("SideEye needs the camera")
+                    .size(12.5)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                RichText::new(format!("Face tracking runs locally on this PC. ({msg})"))
+                    .size(10.5)
+                    .color(pal.text_secondary),
+            );
+            if theme::secondary_button(ui, pal, "Open Camera Settings").clicked() {
+                open_camera_privacy_settings();
+            }
+        });
     } else {
-        draw_camera_preview(
-            ui,
-            settings.enabled,
-            faces,
-            auth_tags,
-            settings.authorized_faces_only && !enrolled_faces.is_empty(),
-            settings.intruder_min_area,
-            settings.intruder_max_gaze_deg,
-            output.face_count,
-            auth_locked,
-            enrollment,
-            cam_tex_id,
-        );
-        draw_yaw_gauge(
-            ui,
-            output.yaw_offset,
-            settings.comfort_zone,
-            settings.comfort_zone + settings.fade_distance,
-        );
-    }
-
-    ui.separator();
-
-    // 3. Triggers
-    if trigger_row(ui, "I look away", &mut settings.look_away_enabled, None) {
-        actions.settings_changed = true;
-    }
-    if trigger_row(ui, "I step away", &mut settings.absent_enabled, None) {
-        actions.settings_changed = true;
-    }
-    if trigger_row(ui, "Someone else looks", &mut settings.intruder_enabled, None) {
-        actions.settings_changed = true;
-    }
-    if settings.intruder_enabled {
-        egui::CollapsingHeader::new(
-            RichText::new("Shoulder-surf sensitivity")
-                .size(11.0)
-                .color(Color32::from_rgb(174, 174, 180)),
-        )
-        .default_open(false)
-        .show(ui, |ui| {
-            draw_shoulder_surf_panel(ui, settings, &mut actions);
+        theme::card(ui, pal, |ui| {
+            draw_camera_preview(
+                ui,
+                pal,
+                settings.enabled,
+                faces,
+                auth_tags,
+                settings.authorized_faces_only && !enrolled_faces.is_empty(),
+                settings.intruder_min_area,
+                settings.intruder_max_gaze_deg,
+                output.face_count,
+                auth_locked,
+                enrollment,
+                cam_tex_id,
+            );
+            ui.add_space(2.0);
+            draw_yaw_gauge(
+                ui,
+                pal,
+                output.yaw_offset,
+                settings.comfort_zone,
+                settings.comfort_zone + settings.fade_distance,
+            );
         });
     }
-    let unlock_tip = format!(
-        "Require an enrolled face profile to keep the screen unblurred. Emergency unlock: {}",
-        settings.hotkey_unlock.label
-    );
-    if trigger_row(
-        ui,
-        "Authorized faces only",
-        &mut settings.authorized_faces_only,
-        Some(&unlock_tip),
-    ) {
-        actions.auth_toggled = Some(settings.authorized_faces_only);
-        actions.settings_changed = true;
-    }
 
-    if settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active {
-        draw_authorized_faces_panel(
-            ui,
-            settings,
-            enrolled_faces,
-            enrollment,
-            enroll_notice,
-            &mut actions,
+    // 3. Protection card
+    theme::section_label(ui, pal, "PROTECTION");
+    theme::card(ui, pal, |ui| {
+        if trigger_row(ui, pal, "I look away", &mut settings.look_away_enabled, None) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(ui, pal, "I step away", &mut settings.absent_enabled, None) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(ui, pal, "Someone else looks", &mut settings.intruder_enabled, None) {
+            actions.settings_changed = true;
+        }
+        if settings.intruder_enabled {
+            let summary = format!(
+                "{:.1}% · ±{}° · {:.1}s",
+                settings.intruder_min_area * 100.0,
+                settings.intruder_max_gaze_deg.round() as i32,
+                settings.intruder_confirm_secs
+            );
+            theme::disclosure_row(
+                ui,
+                pal,
+                "shoulder_surf_panel",
+                "Shoulder-surf sensitivity",
+                Some(&summary),
+                false,
+                |ui| {
+                    draw_shoulder_surf_panel(ui, pal, settings, &mut actions);
+                },
+            );
+        }
+        theme::row_divider(ui, pal);
+        let unlock_tip = format!(
+            "Require an enrolled face profile to keep the screen unblurred. Emergency unlock: {}",
+            settings.hotkey_unlock.label
         );
-    }
-
-    ui.separator();
-
-    // 4. Blur & Windows behavior switches + sliders
-    if trigger_row(
-        ui,
-        "Blur sweeps in as I turn",
-        &mut settings.directional_blur,
-        Some("On: the side of the screen you're turned toward stays readable. Off: whole screen blurs uniformly."),
-    ) {
-        actions.settings_changed = true;
-    }
-    if trigger_row(ui, "Multi-monitor", &mut settings.multi_monitor, None) {
-        actions.settings_changed = true;
-        actions.multi_monitor_changed = true;
-    }
-    if trigger_row(
-        ui,
-        "Keep SideEye window clear",
-        &mut settings.keep_window_clear,
-        Some("Keeps this window sharp and excluded from blur & screen capture while open."),
-    ) {
-        actions.settings_changed = true;
-        actions.window_clear_changed = true;
-    }
-    if trigger_row(
-        ui,
-        "Start with Windows",
-        &mut settings.start_with_windows,
-        None,
-    ) {
-        actions.settings_changed = true;
-        actions.autostart_changed = true;
-    }
-    if trigger_row(
-        ui,
-        "Auto energy saver on battery",
-        &mut settings.auto_battery_saver,
-        Some("Automatically switches to lower camera & UI rates when laptop is unplugged."),
-    ) {
-        actions.settings_changed = true;
-    }
-    if trigger_row(
-        ui,
-        "Keep in tray on close",
-        &mut settings.keep_in_tray_on_close,
-        Some("On: closing (X) hides SideEye to the tray. Off: closing exits the app completely."),
-    ) {
-        actions.settings_changed = true;
-    }
-
-    if labeled_slider(
-        ui,
-        "Comfort zone",
-        &mut settings.comfort_zone,
-        COMFORT_ZONE_RANGE.clone(),
-        "°",
-    ) {
-        actions.settings_changed = true;
-    }
-    if labeled_slider(
-        ui,
-        "Fade distance",
-        &mut settings.fade_distance,
-        5.0..=60.0,
-        "°",
-    ) {
-        actions.settings_changed = true;
-    }
-    if labeled_slider(
-        ui,
-        "Blur strength",
-        &mut settings.blur_strength,
-        16.0..=90.0,
-        "",
-    ) {
-        actions.settings_changed = true;
-    }
-
-    ui.separator();
-
-    egui::CollapsingHeader::new(
-        RichText::new("Shortcuts")
-            .size(11.5)
-            .color(Color32::from_rgb(200, 200, 206)),
-    )
-    .default_open(false)
-    .show(ui, |ui| {
-        draw_shortcuts_panel(ui, settings, recording_hotkey);
+        if trigger_row(
+            ui,
+            pal,
+            "Authorized faces only",
+            &mut settings.authorized_faces_only,
+            Some(&unlock_tip),
+        ) {
+            actions.auth_toggled = Some(settings.authorized_faces_only);
+            actions.settings_changed = true;
+        }
+        if settings.authorized_faces_only || !enrolled_faces.is_empty() || enrollment.active {
+            draw_authorized_faces_panel(
+                ui,
+                pal,
+                settings,
+                enrolled_faces,
+                enrollment,
+                enroll_notice,
+                &mut actions,
+            );
+        }
     });
 
-    let updates_title = match &update_state.status {
-        UpdateStatus::Available(info) => format!("Updates (v{} available)", info.version),
-        _ => "Updates".to_string(),
-    };
-    egui::CollapsingHeader::new(
-        RichText::new(updates_title)
-            .size(11.5)
-            .color(Color32::from_rgb(200, 200, 206)),
-    )
-    .default_open(false)
-    .show(ui, |ui| {
-        draw_updates_panel(ui, settings, update_state, &mut actions);
+    // 4. Behavior card
+    theme::section_label(ui, pal, "BEHAVIOR");
+    theme::card(ui, pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Appearance").size(12.0).color(pal.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::segmented_theme_control(ui, pal, &mut settings.theme_mode) {
+                    actions.settings_changed = true;
+                }
+            });
+        });
+        theme::row_divider(ui, pal);
+        if trigger_row(
+            ui,
+            pal,
+            "Blur sweeps in as I turn",
+            &mut settings.directional_blur,
+            Some("On: the side of the screen you're turned toward stays readable. Off: whole screen blurs uniformly."),
+        ) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(ui, pal, "Multi-monitor", &mut settings.multi_monitor, None) {
+            actions.settings_changed = true;
+            actions.multi_monitor_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(
+            ui,
+            pal,
+            "Keep SideEye window clear",
+            &mut settings.keep_window_clear,
+            Some("Keeps this window sharp and excluded from blur & screen capture while open."),
+        ) {
+            actions.settings_changed = true;
+            actions.window_clear_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(
+            ui,
+            pal,
+            "Start with Windows",
+            &mut settings.start_with_windows,
+            None,
+        ) {
+            actions.settings_changed = true;
+            actions.autostart_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(
+            ui,
+            pal,
+            "Auto energy saver on battery",
+            &mut settings.auto_battery_saver,
+            Some("Automatically switches to lower camera & UI rates when laptop is unplugged."),
+        ) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if trigger_row(
+            ui,
+            pal,
+            "Keep in tray on close",
+            &mut settings.keep_in_tray_on_close,
+            Some("On: closing (X) hides SideEye to the tray. Off: closing exits the app completely."),
+        ) {
+            actions.settings_changed = true;
+        }
     });
 
-    ui.separator();
+    // 5. Sensitivity card
+    theme::section_label(ui, pal, "SENSITIVITY");
+    theme::card(ui, pal, |ui| {
+        if labeled_slider(
+            ui,
+            pal,
+            "Comfort zone",
+            &mut settings.comfort_zone,
+            COMFORT_ZONE_RANGE.clone(),
+            "°",
+        ) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if labeled_slider(
+            ui,
+            pal,
+            "Fade distance",
+            &mut settings.fade_distance,
+            5.0..=60.0,
+            "°",
+        ) {
+            actions.settings_changed = true;
+        }
+        theme::row_divider(ui, pal);
+        if labeled_slider(
+            ui,
+            pal,
+            "Blur strength",
+            &mut settings.blur_strength,
+            16.0..=90.0,
+            "",
+        ) {
+            actions.settings_changed = true;
+        }
+    });
 
-    // 5. Footer
+    // 6. System card
+    theme::section_label(ui, pal, "SYSTEM");
+    theme::card(ui, pal, |ui| {
+        theme::disclosure_row(ui, pal, "shortcuts_panel", "Shortcuts", None, false, |ui| {
+            draw_shortcuts_panel(ui, pal, settings, recording_hotkey);
+        });
+        theme::row_divider(ui, pal);
+        let updates_summary = match &update_state.status {
+            UpdateStatus::Available(info) => format!("v{} ready", info.version),
+            _ => format!("v{CURRENT_VERSION}"),
+        };
+        theme::disclosure_row(
+            ui,
+            pal,
+            "updates_panel",
+            "Updates",
+            Some(&updates_summary),
+            false,
+            |ui| {
+                draw_updates_panel(ui, pal, settings, update_state, &mut actions);
+            },
+        );
+    });
+
+    // 7. Footer bar
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
-        if ui.button("Recenter").clicked() {
+        if theme::secondary_button(ui, pal, "Recenter").clicked() {
             actions.recenter = true;
         }
         let pause_label = if settings.enabled { "Pause" } else { "Resume" };
-        if ui.button(pause_label).clicked() {
+        if theme::secondary_button(ui, pal, pause_label).clicked() {
             settings.enabled = !settings.enabled;
             actions.settings_changed = true;
         }
-        if ui.small_button("Reset Defaults").clicked() {
+        if theme::ghost_button(ui, pal, "Reset Defaults").clicked() {
             actions.reset_defaults = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Quit").clicked() {
+            if theme::danger_button(ui, pal, "Quit").clicked() {
                 actions.quit = true;
             }
         });
     });
-    ui.label(
-        RichText::new(format!(
-            "{} · {} · {}",
-            settings.hotkey_recenter.label,
-            settings.hotkey_pause.label,
-            settings.hotkey_unlock.label
-        ))
-        .font(FontId::monospace(9.5))
-        .color(Color32::from_rgb(115, 115, 122)),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        theme::keycap(ui, pal, &settings.hotkey_recenter.label);
+        theme::keycap(ui, pal, &settings.hotkey_pause.label);
+        theme::keycap(ui, pal, &settings.hotkey_unlock.label);
+    });
 
     actions
 }
 
 fn draw_shoulder_surf_panel(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     settings: &mut Settings,
     actions: &mut PopoverActions,
 ) {
-    let panel_w = (ui.available_width() - 16.0).max(220.0);
-    egui::Frame::new()
-        .fill(Color32::from_rgb(38, 38, 42))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.spacing_mut().slider_width = panel_w - 4.0;
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Min proximity")
-                        .size(10.5)
-                        .color(Color32::from_rgb(200, 200, 206)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_proximity_label(settings.intruder_min_area))
-                            .font(FontId::monospace(10.0))
-                            .color(Color32::from_rgb(174, 174, 180)),
-                    );
-                });
-            });
-            if ui
-                .add(
-                    egui::Slider::new(&mut settings.intruder_min_area, 0.005..=0.050)
-                        .step_by(0.001)
-                        .show_value(false),
-                )
-                .changed()
-            {
-                actions.settings_changed = true;
-            }
+    theme::subcard(ui, pal, |ui| {
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Left: detect distant faces · Right: only close faces behind you")
-                    .size(9.5)
-                    .color(Color32::from_rgb(138, 138, 146)),
+                RichText::new("Min proximity")
+                    .size(10.5)
+                    .color(pal.text_primary),
             );
-
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Gaze angle cone")
-                        .size(10.5)
-                        .color(Color32::from_rgb(200, 200, 206)),
+                    RichText::new(format_proximity_label(settings.intruder_min_area))
+                        .font(FontId::monospace(9.5))
+                        .color(pal.text_secondary),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_gaze_cone_label(settings.intruder_max_gaze_deg))
-                            .font(FontId::monospace(10.0))
-                            .color(Color32::from_rgb(174, 174, 180)),
-                    );
-                });
             });
-            if ui
-                .add(
-                    egui::Slider::new(&mut settings.intruder_max_gaze_deg, 15.0..=65.0)
-                        .step_by(1.0)
-                        .show_value(false),
-                )
-                .changed()
-            {
-                actions.settings_changed = true;
-            }
-            ui.label(
-                RichText::new("Left: straight at screen only · Right: catch wide side glances")
-                    .size(9.5)
-                    .color(Color32::from_rgb(138, 138, 146)),
-            );
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Dwell delay")
-                        .size(10.5)
-                        .color(Color32::from_rgb(200, 200, 206)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format_dwell_label(settings.intruder_confirm_secs))
-                            .font(FontId::monospace(10.0))
-                            .color(Color32::from_rgb(174, 174, 180)),
-                    );
-                });
-            });
-            if ui
-                .add(
-                    egui::Slider::new(&mut settings.intruder_confirm_secs, 0.1..=2.5)
-                        .step_by(0.1)
-                        .show_value(false),
-                )
-                .changed()
-            {
-                actions.settings_changed = true;
-            }
-            ui.label(
-                RichText::new("Left: blur immediately · Right: ignore brief passersby")
-                    .size(9.5)
-                    .color(Color32::from_rgb(138, 138, 146)),
-            );
         });
+        if theme::precision_slider(ui, pal, &mut settings.intruder_min_area, 0.005..=0.050, Some(0.001)) {
+            actions.settings_changed = true;
+        }
+        ui.label(
+            RichText::new("Left: distant faces · Right: only close faces behind you")
+                .size(9.5)
+                .color(pal.text_muted),
+        );
+
+        theme::row_divider(ui, pal);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Gaze angle cone")
+                    .size(10.5)
+                    .color(pal.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format_gaze_cone_label(settings.intruder_max_gaze_deg))
+                        .font(FontId::monospace(9.5))
+                        .color(pal.text_secondary),
+                );
+            });
+        });
+        if theme::precision_slider(
+            ui,
+            pal,
+            &mut settings.intruder_max_gaze_deg,
+            15.0..=65.0,
+            Some(1.0),
+        ) {
+            actions.settings_changed = true;
+        }
+        ui.label(
+            RichText::new("Left: straight at screen only · Right: catch wide side glances")
+                .size(9.5)
+                .color(pal.text_muted),
+        );
+
+        theme::row_divider(ui, pal);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Dwell delay")
+                    .size(10.5)
+                    .color(pal.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format_dwell_label(settings.intruder_confirm_secs))
+                        .font(FontId::monospace(9.5))
+                        .color(pal.text_secondary),
+                );
+            });
+        });
+        if theme::precision_slider(
+            ui,
+            pal,
+            &mut settings.intruder_confirm_secs,
+            0.1..=2.5,
+            Some(0.1),
+        ) {
+            actions.settings_changed = true;
+        }
+        ui.label(
+            RichText::new("Left: blur immediately · Right: ignore brief passersby")
+                .size(9.5)
+                .color(pal.text_muted),
+        );
+    });
 }
 
 fn format_proximity_label(area: f64) -> String {
@@ -1256,190 +1338,180 @@ fn format_dwell_label(secs: f64) -> String {
 
 fn draw_shortcuts_panel(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     settings: &Settings,
     recording_hotkey: &mut Option<HotkeySlot>,
 ) {
-    let panel_w = (ui.available_width() - 16.0).max(220.0);
-    egui::Frame::new()
-        .fill(Color32::from_rgb(38, 38, 42))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-
-            let rows = [
-                ("Recenter", HotkeySlot::Recenter, &settings.hotkey_recenter.label),
-                ("Pause / Release", HotkeySlot::Pause, &settings.hotkey_pause.label),
-                ("Emergency Unlock", HotkeySlot::Unlock, &settings.hotkey_unlock.label),
-            ];
-            for (title, slot, current_label) in rows {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(title)
-                            .size(11.0)
-                            .color(Color32::from_rgb(215, 215, 220)),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_recording = *recording_hotkey == Some(slot);
-                        let btn_text = if is_recording {
-                            "Press keys (Esc)…"
-                        } else {
-                            current_label.as_str()
-                        };
-                        if ui.small_button(btn_text).clicked() {
-                            *recording_hotkey = if is_recording { None } else { Some(slot) };
-                        }
-                    });
-                });
+    theme::subcard(ui, pal, |ui| {
+        let rows = [
+            ("Recenter", HotkeySlot::Recenter, &settings.hotkey_recenter.label),
+            ("Pause / Release", HotkeySlot::Pause, &settings.hotkey_pause.label),
+            ("Emergency Unlock", HotkeySlot::Unlock, &settings.hotkey_unlock.label),
+        ];
+        for (idx, (title, slot, current_label)) in rows.iter().enumerate() {
+            if idx > 0 {
+                theme::row_divider(ui, pal);
             }
-        });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(*title).size(11.0).color(pal.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let is_recording = *recording_hotkey == Some(*slot);
+                    let btn_text = if is_recording {
+                        "Press keys (Esc)…"
+                    } else {
+                        current_label.as_str()
+                    };
+                    if theme::secondary_button(ui, pal, btn_text).clicked() {
+                        *recording_hotkey = if is_recording { None } else { Some(*slot) };
+                    }
+                });
+            });
+        }
+    });
 }
 
 fn draw_authorized_faces_panel(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     settings: &mut Settings,
     enrolled_faces: &mut [EnrolledFace],
     enrollment: &EnrollmentProgress,
     enroll_notice: Option<&str>,
     actions: &mut PopoverActions,
 ) {
-    let panel_w = (ui.available_width() - 16.0).max(220.0);
-    egui::Frame::new()
-        .fill(Color32::from_rgb(38, 38, 42))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-
-            if enrollment.active {
-                let frac = (enrollment.collected as f32 / enrollment.target.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                let step_text = if enrollment.center_locked {
-                    format!(
-                        "{} ({}/{} angles)",
-                        enrollment.prompt, enrollment.collected, enrollment.target
-                    )
-                } else {
-                    format!(
-                        "{} ({}/{})",
-                        enrollment.prompt, enrollment.collected, enrollment.target
-                    )
-                };
-                ui.horizontal(|ui| {
+    theme::subcard(ui, pal, |ui| {
+        let panel_w = ui.available_width().max(180.0);
+        if enrollment.active {
+            let frac = (enrollment.collected as f32 / enrollment.target.max(1) as f32)
+                .clamp(0.0, 1.0);
+            let step_text = if enrollment.center_locked {
+                format!(
+                    "{} ({}/{} angles)",
+                    enrollment.prompt, enrollment.collected, enrollment.target
+                )
+            } else {
+                format!(
+                    "{} ({}/{})",
+                    enrollment.prompt, enrollment.collected, enrollment.target
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(step_text).size(10.5).color(pal.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::secondary_button(ui, pal, "Cancel").clicked() {
+                        actions.cancel_enrollment = true;
+                    }
+                });
+            });
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .fill(pal.accent)
+                    .desired_height(5.0),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, pal, "+ Add Face").clicked() {
+                    actions.start_enrollment = true;
+                }
+                if enrolled_faces.is_empty() {
                     ui.label(
-                        RichText::new(step_text)
-                            .size(11.0)
-                            .color(Color32::WHITE),
+                        RichText::new("Enroll a face to lock")
+                            .size(10.0)
+                            .color(pal.warn),
                     );
+                } else {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Cancel").clicked() {
-                            actions.cancel_enrollment = true;
+                        if theme::danger_button(ui, pal, "Clear All").clicked() {
+                            actions.clear_all_faces = true;
                         }
                     });
-                });
-                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.small_button("+ Add Face").clicked() {
-                        actions.start_enrollment = true;
-                    }
-                    if enrolled_faces.is_empty() {
-                        ui.label(
-                            RichText::new("Enroll a face to lock")
-                                .size(10.5)
-                                .color(Color32::from_rgb(255, 180, 70)),
-                        );
-                    } else {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Clear All").clicked() {
-                                actions.clear_all_faces = true;
+                }
+            });
+        }
+
+        if let Some(notice) = enroll_notice {
+            ui.label(RichText::new(notice).size(10.0).color(pal.accent));
+        }
+
+        if !enrolled_faces.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("authorized_faces_list")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    for face in enrolled_faces.iter_mut() {
+                        ui.horizontal(|ui| {
+                            let edit_w = (panel_w - 38.0).max(110.0);
+                            let resp = ui.add_sized(
+                                Vec2::new(edit_w, 22.0),
+                                egui::TextEdit::singleline(&mut face.label)
+                                    .font(FontId::proportional(11.0))
+                                    .text_color(pal.text_primary)
+                                    .frame(
+                                        egui::Frame::new()
+                                            .fill(pal.bg_card)
+                                            .stroke(Stroke::new(1.0, pal.border_strong))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(egui::Margin::symmetric(6, 2)),
+                                    ),
+                            );
+                            if resp.changed() {
+                                actions.faces_renamed = true;
                             }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("×").color(pal.danger))
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.remove_face_id = Some(face.id);
+                                }
+                            });
                         });
                     }
                 });
-            }
+        }
 
-            if let Some(notice) = enroll_notice {
-                ui.label(
-                    RichText::new(notice)
-                        .size(10.5)
-                        .color(Color32::from_rgb(100, 210, 125)),
-                );
-            }
+        theme::row_divider(ui, pal);
 
-            if !enrolled_faces.is_empty() {
-                egui::ScrollArea::vertical()
-                    .id_salt("authorized_faces_list")
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        for face in enrolled_faces.iter_mut() {
-                            ui.horizontal(|ui| {
-                                let edit_w = (panel_w - 42.0).max(120.0);
-                                let resp = ui.add_sized(
-                                    Vec2::new(edit_w, 20.0),
-                                    egui::TextEdit::singleline(&mut face.label)
-                                        .font(FontId::proportional(11.5))
-                                        .frame(
-                                            egui::Frame::new()
-                                                .fill(Color32::from_rgb(48, 48, 54))
-                                                .corner_radius(CornerRadius::same(5))
-                                                .inner_margin(egui::Margin::symmetric(6, 2)),
-                                        ),
-                                );
-                                if resp.changed() {
-                                    actions.faces_renamed = true;
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .small_button(
-                                            RichText::new("×")
-                                                .color(Color32::from_rgb(255, 95, 85)),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.remove_face_id = Some(face.id);
-                                    }
-                                });
-                            });
-                        }
-                    });
-            }
-
-            // Match strictness slider (0.30..=0.65)
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Match strictness")
-                        .size(10.5)
-                        .color(Color32::from_rgb(200, 200, 206)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:.2}", settings.face_similarity_threshold))
-                            .font(FontId::monospace(10.5))
-                            .color(Color32::from_rgb(174, 174, 180)),
-                    );
-                });
-            });
-            ui.spacing_mut().slider_width = panel_w - 4.0;
-            if ui
-                .add(
-                    egui::Slider::new(&mut settings.face_similarity_threshold, 0.30..=0.65)
-                        .step_by(0.01)
-                        .show_value(false),
-                )
-                .changed()
-            {
-                actions.settings_changed = true;
-            }
-
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("Emergency unlock: {}", settings.hotkey_unlock.label))
-                    .size(10.0)
-                    .color(Color32::from_rgb(142, 142, 150)),
+                RichText::new("Match strictness")
+                    .size(10.5)
+                    .color(pal.text_primary),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:.2}", settings.face_similarity_threshold))
+                        .font(FontId::monospace(10.0))
+                        .color(pal.text_secondary),
+                );
+            });
         });
+        if theme::precision_slider_f32(
+            ui,
+            pal,
+            &mut settings.face_similarity_threshold,
+            0.25..=0.65,
+            0.01,
+        ) {
+            actions.settings_changed = true;
+        }
+        ui.label(
+            RichText::new("Lower = more forgiving (default 0.36); higher = stricter.")
+                .size(9.5)
+                .color(pal.text_muted),
+        );
+
+        ui.label(
+            RichText::new(format!("Emergency unlock: {}", settings.hotkey_unlock.label))
+                .size(9.5)
+                .color(pal.text_muted),
+        );
+    });
 }
 
 fn status_text(
@@ -1476,6 +1548,7 @@ fn status_text(
 
 fn draw_brand_header_icon(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     brand_tex_id: Option<egui::TextureId>,
     enabled: bool,
     reason: ShieldReason,
@@ -1483,20 +1556,20 @@ fn draw_brand_header_icon(
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
     let p = ui.painter();
     let dot_color = if !enabled {
-        Color32::from_rgb(130, 130, 136)
+        pal.text_muted
     } else if reason == ShieldReason::Intruder {
-        Color32::from_rgb(255, 69, 58)
+        pal.danger
     } else if reason != ShieldReason::None {
-        Color32::from_rgb(255, 180, 0)
+        pal.warn
     } else {
-        Color32::from_rgb(52, 211, 128)
+        pal.accent
     };
 
     if let Some(tex_id) = brand_tex_id {
         let tint = if enabled {
             Color32::WHITE
         } else {
-            Color32::from_rgba_unmultiplied(180, 180, 190, 180)
+            Color32::from_rgba_unmultiplied(210, 210, 210, 170)
         };
         p.image(
             tex_id,
@@ -1505,8 +1578,8 @@ fn draw_brand_header_icon(
             tint,
         );
         let dot_center = rect.right_bottom() - Vec2::splat(4.0);
-        p.circle_filled(dot_center, 4.6, Color32::from_rgb(28, 28, 30));
-        p.circle_filled(dot_center, 3.2, dot_color);
+        p.circle_filled(dot_center, 4.8, pal.bg_card);
+        p.circle_filled(dot_center, 3.3, dot_color);
     } else {
         let c = rect.center();
         p.circle_stroke(c, 10.0, Stroke::new(1.8, dot_color));
@@ -1514,9 +1587,29 @@ fn draw_brand_header_icon(
     }
 }
 
+fn draw_corner_brackets(p: &egui::Painter, rect: Rect, color: Color32, len: f32, stroke_w: f32) {
+    let l = len.min(rect.width() * 0.28).min(rect.height() * 0.28);
+    let st = Stroke::new(stroke_w, color);
+    let (tl, tr, bl, br) = (
+        rect.left_top(),
+        rect.right_top(),
+        rect.left_bottom(),
+        rect.right_bottom(),
+    );
+    p.line_segment([tl, tl + Vec2::new(l, 0.0)], st);
+    p.line_segment([tl, tl + Vec2::new(0.0, l)], st);
+    p.line_segment([tr, tr + Vec2::new(-l, 0.0)], st);
+    p.line_segment([tr, tr + Vec2::new(0.0, l)], st);
+    p.line_segment([bl, bl + Vec2::new(l, 0.0)], st);
+    p.line_segment([bl, bl + Vec2::new(0.0, -l)], st);
+    p.line_segment([br, br + Vec2::new(-l, 0.0)], st);
+    p.line_segment([br, br + Vec2::new(0.0, -l)], st);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_camera_preview(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     enabled: bool,
     faces: &[DetectedFace],
     auth_tags: &[FaceAuthTag],
@@ -1528,11 +1621,11 @@ fn draw_camera_preview(
     enrollment: &EnrollmentProgress,
     cam_tex_id: Option<egui::TextureId>,
 ) {
-    let preview_w = ui.available_width().max(240.0);
+    let preview_w = ui.available_width().max(200.0);
     let size = Vec2::new(preview_w, preview_w * 0.75);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), Color32::BLACK);
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(30, 32, 34));
 
     if enabled {
         if let Some(tid) = cam_tex_id {
@@ -1567,58 +1660,63 @@ fn draw_camera_preview(
 
             let (color, tag_text) = if is_passerby {
                 (
-                    Color32::from_rgb(130, 130, 138),
+                    Color32::from_rgb(165, 168, 174),
                     Some("Passerby".to_string()),
                 )
             } else if auth_active {
                 match tag {
                     FaceAuthTag::Authorized { label, score } => (
-                        Color32::from_rgb(52, 199, 89),
+                        Color32::from_rgb(92, 191, 146),
                         Some(format!("{label} ({score:.2})")),
                     ),
-                    FaceAuthTag::Unknown { .. } => {
+                    FaceAuthTag::Unknown { score } => {
                         let c = if auth_locked {
-                            Color32::from_rgb(255, 59, 48)
+                            Color32::from_rgb(232, 108, 104)
                         } else {
-                            Color32::from_rgb(255, 149, 0)
+                            Color32::from_rgb(232, 172, 76)
                         };
-                        (c, Some("Unknown".to_string()))
+                        (c, Some(format!("Unknown ({score:.2})")))
                     }
                     FaceAuthTag::Unchecked => {
                         let c = if Some(i) == primary_idx {
-                            Color32::from_rgb(52, 199, 89)
+                            Color32::from_rgb(92, 191, 146)
                         } else {
-                            Color32::from_rgb(255, 59, 48)
+                            Color32::from_rgb(232, 108, 104)
                         };
                         (c, None)
                     }
                 }
             } else {
                 let c = if Some(i) == primary_idx {
-                    Color32::from_rgb(52, 199, 89)
+                    Color32::from_rgb(92, 191, 146)
                 } else {
-                    Color32::from_rgb(255, 59, 48)
+                    Color32::from_rgb(232, 108, 104)
                 };
                 (c, None)
             };
 
-            p.rect_stroke(
-                box_rect,
-                CornerRadius::same(8),
-                Stroke::new(2.0, color),
-                egui::StrokeKind::Inside,
-            );
+            draw_corner_brackets(p, box_rect, color, 14.0, 2.0);
 
             if let Some(txt) = tag_text {
-                let galley = p.layout_no_wrap(txt, FontId::monospace(10.0), Color32::WHITE);
+                let galley = p.layout_no_wrap(txt, FontId::monospace(9.5), Color32::WHITE);
+                let pill_w = galley.size().x + 18.0;
+                let pill_h = galley.size().y + 5.0;
                 let lbl_pos = Pos2::new(
-                    box_rect.left().clamp(rect.left(), rect.right() - galley.size().x - 10.0),
-                    (box_rect.top() - galley.size().y - 6.0).max(rect.top() + 4.0),
+                    box_rect.left().clamp(rect.left() + 4.0, rect.right() - pill_w - 4.0),
+                    (box_rect.top() - pill_h - 4.0).max(rect.top() + 4.0),
                 );
-                let lbl_rect =
-                    Rect::from_min_size(lbl_pos, galley.size() + Vec2::new(10.0, 4.0));
-                p.rect_filled(lbl_rect, CornerRadius::same(6), color);
-                p.galley(lbl_pos + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+                let lbl_rect = Rect::from_min_size(lbl_pos, Vec2::new(pill_w, pill_h));
+                p.rect_filled(
+                    lbl_rect,
+                    CornerRadius::same(5),
+                    Color32::from_rgba_unmultiplied(24, 26, 29, 205),
+                );
+                p.circle_filled(
+                    Pos2::new(lbl_rect.left() + 7.0, lbl_rect.center().y),
+                    2.6,
+                    color,
+                );
+                p.galley(lbl_pos + Vec2::new(13.0, 2.5), galley, Color32::WHITE);
             }
         }
 
@@ -1628,16 +1726,15 @@ fn draw_camera_preview(
         } else {
             format!("{face_count} faces")
         };
-        let galley = p.layout_no_wrap(label, FontId::monospace(10.0), Color32::WHITE);
+        let galley = p.layout_no_wrap(label, FontId::monospace(9.5), Color32::WHITE);
         let pill_pos = Pos2::new(rect.left() + 8.0, rect.top() + 8.0);
-        let pill_rect =
-            Rect::from_min_size(pill_pos, galley.size() + Vec2::new(14.0, 6.0));
+        let pill_rect = Rect::from_min_size(pill_pos, galley.size() + Vec2::new(14.0, 5.0));
         p.rect_filled(
             pill_rect,
-            CornerRadius::same(10),
-            Color32::from_black_alpha(145),
+            CornerRadius::same(5),
+            Color32::from_rgba_unmultiplied(24, 26, 29, 175),
         );
-        p.galley(pill_pos + Vec2::new(7.0, 3.0), galley, Color32::WHITE);
+        p.galley(pill_pos + Vec2::new(7.0, 2.5), galley, Color32::WHITE);
 
         if enrollment.active {
             let time_secs = ui.ctx().input(|i| i.time);
@@ -1646,11 +1743,18 @@ fn draw_camera_preview(
     } else {
         let galley = p.layout_no_wrap(
             "Camera off".to_string(),
-            FontId::proportional(12.0),
-            Color32::from_white_alpha(155),
+            FontId::proportional(11.5),
+            Color32::from_rgb(185, 188, 192),
         );
         p.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
     }
+
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn ray_to_rect_edge(center: Pos2, dir: Vec2, rect: Rect) -> Pos2 {
@@ -1860,66 +1964,76 @@ fn draw_face_id_overlay(
 
 fn draw_yaw_gauge(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     offset: Option<f64>,
     comfort_zone: f64,
     full_angle: f64,
 ) {
     let span = 60.0f32;
-    let width = ui.available_width().max(240.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
-    let bar = Rect::from_center_size(rect.center(), Vec2::new(width, 8.0));
+    let width = ui.available_width().max(180.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+    let bar_y = rect.top() + 7.0;
+    let bar = Rect::from_center_size(Pos2::new(rect.center().x, bar_y), Vec2::new(width, 6.0));
     let scale = width / (span * 2.0);
     let p = ui.painter();
 
-    p.rect_filled(
-        bar,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(255, 59, 48, 90),
-    );
+    p.rect_filled(bar, CornerRadius::same(3), Color32::from_rgba_unmultiplied(196, 102, 98, 120));
     let amber_w = (full_angle as f32).min(span) * 2.0 * scale;
     p.rect_filled(
-        Rect::from_center_size(bar.center(), Vec2::new(amber_w, 8.0)),
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(255, 149, 0, 155),
+        Rect::from_center_size(bar.center(), Vec2::new(amber_w, 6.0)),
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(209, 154, 64, 145),
     );
     let green_w = (comfort_zone as f32).min(span) * 2.0 * scale;
     p.rect_filled(
-        Rect::from_center_size(bar.center(), Vec2::new(green_w, 8.0)),
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(52, 199, 89, 195),
+        Rect::from_center_size(bar.center(), Vec2::new(green_w, 6.0)),
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(63, 125, 99, 175),
+    );
+    p.line_segment(
+        [Pos2::new(bar.center().x, bar.top() - 1.5), Pos2::new(bar.center().x, bar.bottom() + 1.5)],
+        Stroke::new(1.0, pal.gauge_center_tick),
     );
 
     if let Some(yaw) = offset {
         let clamped = (-yaw as f32).clamp(-span, span);
         let nx = bar.center().x + clamped * scale;
-        let needle = Rect::from_center_size(Pos2::new(nx, bar.center().y), Vec2::new(4.0, 14.0));
-        p.rect_filled(needle, CornerRadius::same(2), Color32::WHITE);
+        let halo = Rect::from_center_size(Pos2::new(nx, bar_y), Vec2::new(6.0, 14.0));
+        p.rect_filled(halo, CornerRadius::same(3), pal.bg_card);
+        let needle = Rect::from_center_size(Pos2::new(nx, bar_y), Vec2::new(3.5, 11.5));
+        p.rect_filled(needle, CornerRadius::same(2), pal.text_primary);
     }
+
+    let lbl_y = bar.bottom() + 2.0;
+    let left_g = p.layout_no_wrap("−60°".to_string(), FontId::monospace(8.5), pal.text_muted);
+    let mid_g = p.layout_no_wrap("0°".to_string(), FontId::monospace(8.5), pal.text_muted);
+    let right_g = p.layout_no_wrap("+60°".to_string(), FontId::monospace(8.5), pal.text_muted);
+    p.galley(Pos2::new(bar.left(), lbl_y), left_g, pal.text_muted);
+    p.galley(
+        Pos2::new(bar.center().x - mid_g.size().x * 0.5, lbl_y),
+        mid_g,
+        pal.text_muted,
+    );
+    p.galley(
+        Pos2::new(bar.right() - right_g.size().x, lbl_y),
+        right_g,
+        pal.text_muted,
+    );
 }
 
 fn trigger_row(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     title: &str,
     value: &mut bool,
     tooltip: Option<&str>,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        let resp = ui.label(RichText::new(title).size(12.0).color(Color32::WHITE));
-        if let Some(tip) = tooltip {
-            resp.on_hover_text(tip);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if toggle_switch(ui, value) {
-                changed = true;
-            }
-        });
-    });
-    changed
+    theme::row_header_toggle(ui, pal, title, value, tooltip)
 }
 
 fn labeled_slider(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     title: &str,
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
@@ -1929,57 +2043,20 @@ fn labeled_slider(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(11.0).color(Color32::WHITE));
+            ui.label(RichText::new(title).size(11.5).color(pal.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{}{}", value.round() as i32, unit))
-                        .font(FontId::monospace(11.0))
-                        .color(Color32::from_rgb(174, 174, 180)),
+                        .font(FontId::monospace(10.5))
+                        .color(pal.text_secondary),
                 );
             });
         });
-        ui.spacing_mut().slider_width = ui.available_width().max(220.0);
-        if ui
-            .add(egui::Slider::new(value, range).show_value(false))
-            .changed()
-        {
+        if theme::precision_slider(ui, pal, value, range, Some(1.0)) {
             changed = true;
         }
     });
     changed
-}
-
-fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> bool {
-    let size = Vec2::new(34.0, 18.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-    let bg = Color32::from_rgb(
-        (58.0 + how_on * (52.0 - 58.0)) as u8,
-        (58.0 + how_on * (199.0 - 58.0)) as u8,
-        (60.0 + how_on * (89.0 - 60.0)) as u8,
-    );
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(9), bg);
-    let r = 7.0;
-    let cx = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, how_on);
-    p.circle_filled(Pos2::new(cx, rect.center().y), r, Color32::WHITE);
-    response.changed()
-}
-
-fn configure_dark_theme(ctx: &Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(28, 28, 30);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(54, 54, 58);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(72, 72, 78);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(10, 132, 255);
-    style.visuals.selection.bg_fill = Color32::from_rgb(10, 132, 255);
-    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 fn open_camera_privacy_settings() {
@@ -2003,59 +2080,53 @@ fn open_shell_target(target_url: &str) {
 
 fn draw_update_banner(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     update_state: &UpdateUiState,
     actions: &mut PopoverActions,
 ) {
-    let banner_w = ui.available_width().max(240.0);
     match &update_state.status {
         UpdateStatus::Available(info)
             if update_state.dismissed_tag.as_deref() != Some(info.tag.as_str()) =>
         {
             egui::Frame::new()
-                .fill(Color32::from_rgb(30, 48, 70))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(64, 136, 224)))
-                .corner_radius(CornerRadius::same(10))
+                .fill(pal.accent_dim)
+                .stroke(Stroke::new(1.0, pal.accent_border))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_width((banner_w - 22.0).max(200.0));
+                    ui.set_width((ui.available_width() - 2.0).max(180.0));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("Update available: v{}", info.version))
-                                .size(12.0)
+                                .size(11.5)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Later").clicked() {
+                            if theme::ghost_button(ui, pal, "Later").clicked() {
                                 actions.dismiss_update = true;
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Update Now").color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_rgb(46, 125, 220)),
-                                )
-                                .clicked()
-                            {
+                            if theme::primary_button(ui, pal, "Update Now").clicked() {
                                 actions.start_update = true;
                             }
                         });
                     });
                     if !info.notes.is_empty() {
-                        egui::CollapsingHeader::new(
-                            RichText::new("What's New")
-                                .size(11.0)
-                                .color(Color32::from_rgb(185, 212, 245)),
-                        )
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&info.notes)
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(220, 225, 232)),
-                            );
-                        });
+                        theme::disclosure_row(
+                            ui,
+                            pal,
+                            "update_banner_notes",
+                            "What's New",
+                            None,
+                            false,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(&info.notes)
+                                        .size(10.0)
+                                        .color(pal.text_secondary),
+                                );
+                            },
+                        );
                     }
                 });
         }
@@ -2064,41 +2135,35 @@ fn draw_update_banner(
             downloaded,
             total,
         } => {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(30, 48, 70))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(64, 136, 224)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width((banner_w - 22.0).max(200.0));
-                    let dl_mb = *downloaded as f64 / 1_048_576.0;
-                    let (frac, text) = match total {
-                        Some(tot) if *tot > 0 => {
-                            let f = (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0);
-                            let tot_mb = *tot as f64 / 1_048_576.0;
-                            (
-                                f,
-                                format!("Downloading v{}... {dl_mb:.1} / {tot_mb:.1} MB", info.version),
-                            )
-                        }
-                        _ => (0.25, format!("Downloading v{}... {dl_mb:.1} MB", info.version)),
-                    };
-                    ui.add(egui::ProgressBar::new(frac).text(text));
-                });
+            theme::card(ui, pal, |ui| {
+                let dl_mb = *downloaded as f64 / 1_048_576.0;
+                let (frac, text) = match total {
+                    Some(tot) if *tot > 0 => {
+                        let f = (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0);
+                        let tot_mb = *tot as f64 / 1_048_576.0;
+                        (
+                            f,
+                            format!("Downloading v{}... {dl_mb:.1} / {tot_mb:.1} MB", info.version),
+                        )
+                    }
+                    _ => (0.25, format!("Downloading v{}... {dl_mb:.1} MB", info.version)),
+                };
+                ui.add(egui::ProgressBar::new(frac).fill(pal.accent).text(text));
+            });
         }
         UpdateStatus::Installing(ver) => {
             egui::Frame::new()
-                .fill(Color32::from_rgb(30, 58, 44))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(52, 199, 89)))
-                .corner_radius(CornerRadius::same(10))
+                .fill(pal.accent_dim)
+                .stroke(Stroke::new(1.0, pal.accent))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_width((banner_w - 22.0).max(200.0));
+                    ui.set_width((ui.available_width() - 2.0).max(180.0));
                     ui.label(
                         RichText::new(format!("Installing v{ver} and restarting SideEye..."))
-                            .size(11.5)
+                            .size(11.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(pal.text_primary),
                     );
                 });
         }
@@ -2108,88 +2173,82 @@ fn draw_update_banner(
 
 fn draw_updates_panel(
     ui: &mut egui::Ui,
+    pal: &ThemePalette,
     settings: &mut Settings,
     update_state: &UpdateUiState,
     actions: &mut PopoverActions,
 ) {
-    let panel_w = (ui.available_width() - 16.0).max(220.0);
-    egui::Frame::new()
-        .fill(Color32::from_rgb(38, 38, 42))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(panel_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+    theme::subcard(ui, pal, |ui| {
+        if trigger_row(
+            ui,
+            pal,
+            "Check for updates on startup",
+            &mut settings.auto_check_updates,
+            Some("Automatically checks GitHub Releases when SideEye opens. Turn off for offline use."),
+        ) {
+            actions.settings_changed = true;
+        }
 
-            if trigger_row(
-                ui,
-                "Check for updates on startup",
-                &mut settings.auto_check_updates,
-                Some("Automatically checks GitHub Releases when SideEye opens. Turn off for offline use."),
-            ) {
-                actions.settings_changed = true;
+        ui.label(
+            RichText::new(format!("Installed version: v{CURRENT_VERSION}"))
+                .size(10.0)
+                .color(pal.text_secondary),
+        );
+
+        match &update_state.status {
+            UpdateStatus::Checking => {
+                ui.label(
+                    RichText::new("Checking GitHub Releases...")
+                        .size(10.0)
+                        .color(pal.text_secondary),
+                );
             }
-
-            ui.label(
-                RichText::new(format!("Installed version: v{CURRENT_VERSION}"))
-                    .size(10.5)
-                    .color(Color32::from_rgb(174, 174, 180)),
-            );
-
-            match &update_state.status {
-                UpdateStatus::Checking => {
-                    ui.label(
-                        RichText::new("Checking GitHub Releases...")
-                            .size(10.5)
-                            .color(Color32::from_rgb(140, 195, 255)),
-                    );
-                }
-                UpdateStatus::UpToDate => {
-                    ui.label(
-                        RichText::new("You are on the latest version.")
-                            .size(10.5)
-                            .color(Color32::from_rgb(52, 199, 89)),
-                    );
-                }
-                UpdateStatus::Available(info) => {
-                    ui.label(
-                        RichText::new(format!("New version ready: v{}", info.version))
-                            .size(10.5)
-                            .color(Color32::from_rgb(140, 195, 255)),
-                    );
-                }
-                UpdateStatus::Error(err) => {
-                    ui.label(
-                        RichText::new(format!("Update check failed: {err}"))
-                            .size(10.0)
-                            .color(Color32::from_rgb(255, 110, 100)),
-                    );
-                }
-                _ => {}
+            UpdateStatus::UpToDate => {
+                ui.label(
+                    RichText::new("You are on the latest version.")
+                        .size(10.0)
+                        .color(pal.accent),
+                );
             }
+            UpdateStatus::Available(info) => {
+                ui.label(
+                    RichText::new(format!("New version ready: v{}", info.version))
+                        .size(10.0)
+                        .color(pal.accent),
+                );
+            }
+            UpdateStatus::Error(err) => {
+                ui.label(
+                    RichText::new(format!("Update check failed: {err}"))
+                        .size(10.0)
+                        .color(pal.danger),
+                );
+            }
+            _ => {}
+        }
 
-            ui.horizontal(|ui| {
-                if !matches!(
-                    update_state.status,
-                    UpdateStatus::Checking
-                        | UpdateStatus::Downloading { .. }
-                        | UpdateStatus::Installing(_)
-                ) && ui.small_button("Check for Updates").clicked()
-                {
-                    actions.check_updates = true;
+        ui.horizontal(|ui| {
+            if !matches!(
+                update_state.status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing(_)
+            ) && theme::secondary_button(ui, pal, "Check for Updates").clicked()
+            {
+                actions.check_updates = true;
+            }
+            if let UpdateStatus::Available(info) = &update_state.status {
+                if theme::primary_button(ui, pal, "Update Now").clicked() {
+                    actions.start_update = true;
                 }
-                if let UpdateStatus::Available(info) = &update_state.status {
-                    if ui.small_button("Update Now").clicked() {
-                        actions.start_update = true;
-                    }
-                    if ui.small_button("Release Notes").clicked() {
-                        open_shell_target(&info.html_url);
-                    }
-                } else if ui.small_button("GitHub Releases").clicked() {
-                    open_shell_target(RELEASES_PAGE_URL);
+                if theme::ghost_button(ui, pal, "Release Notes").clicked() {
+                    open_shell_target(&info.html_url);
                 }
-            });
+            } else if theme::ghost_button(ui, pal, "GitHub Releases").clicked() {
+                open_shell_target(RELEASES_PAGE_URL);
+            }
         });
+    });
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -2226,7 +2285,8 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
         let hicon_sm = load_exe_icon(hinst, small_sz);
 
         let class_name = to_wide("SideEyePopoverWindow");
-        let dark_brush = CreateSolidBrush(COLORREF(0x001E_1C1C));
+        let init_pal = ThemePalette::resolve(ThemeMode::System, system_uses_light_theme());
+        let canvas_brush = CreateSolidBrush(COLORREF(init_pal.colorref));
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(popover_wndproc),
@@ -2234,7 +2294,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
             hIcon: hicon_big,
             hIconSm: hicon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: dark_brush,
+            hbrBackground: canvas_brush,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -2285,7 +2345,7 @@ fn create_popover_hwnd(shared: Rc<RefCell<SharedInput>>) -> Result<HWND, String>
             );
         }
 
-        let dark: i32 = 1;
+        let dark: i32 = if init_pal.is_dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -2437,6 +2497,10 @@ unsafe extern "system" fn popover_wndproc(
             );
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
             state.shared.borrow_mut().closed_requested = true;
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            state.shared.borrow_mut().system_theme_changed = true;
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -2757,12 +2821,12 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(28, 28, 30))
-                            .inner_margin(egui::Margin::same(14)),
+                            .fill(pop.active_palette.bg_canvas)
+                            .inner_margin(egui::Margin::same(12)),
                     )
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.set_width(DEFAULT_LOGICAL_WIDTH - 28.0);
+                            ui.set_width(DEFAULT_LOGICAL_WIDTH - 24.0);
                             let _ = draw_popover_ui(
                                 ui,
                                 &mut settings.clone(),
@@ -2788,7 +2852,7 @@ mod tests {
             .iter()
             .find_map(|cs| find_label_y(&cs.shape, "Authorized faces only"))
             .expect("should locate Authorized faces only label");
-        let switch_center = Pos2::new(pop.current_logical_width - 31.0, row_y);
+        let switch_center = Pos2::new(pop.current_logical_width - 42.0, row_y);
 
         let _ = pop.render(
             &mut settings,
@@ -2869,6 +2933,7 @@ mod tests {
 
         // Test direct toggle_switch unit contract as well.
         let ctx = Context::default();
+        let pal = &ThemePalette::LIGHT;
         let mut val = false;
         let _ = ctx.run_ui(
             RawInput {
@@ -2876,7 +2941,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = toggle_switch(ui, &mut val);
+                let _ = theme::toggle_switch(ui, pal, &mut val);
             },
         );
         let mut reported_changed = false;
@@ -2895,7 +2960,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                reported_changed |= toggle_switch(ui, &mut val);
+                reported_changed |= theme::toggle_switch(ui, pal, &mut val);
             },
         );
         let _ = ctx.run_ui(
@@ -2910,7 +2975,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                reported_changed |= toggle_switch(ui, &mut val);
+                reported_changed |= theme::toggle_switch(ui, pal, &mut val);
             },
         );
         assert!(val, "toggle_switch should flip bool on click");
@@ -3379,6 +3444,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let _ = draw_popover_ui_with_power(
                         ui,
+                        &ThemePalette::LIGHT,
                         &mut settings,
                         &output,
                         &[],
@@ -3433,6 +3499,7 @@ mod tests {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let _ = draw_popover_ui_with_power(
                             ui,
+                            &ThemePalette::LIGHT,
                             &mut settings,
                             &output,
                             &[],
@@ -3479,6 +3546,7 @@ mod tests {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let _ = draw_popover_ui_with_power(
                             ui,
+                            &ThemePalette::LIGHT,
                             &mut settings,
                             &output,
                             &[],
@@ -3499,5 +3567,97 @@ mod tests {
             );
         }
         assert!(!settings.keep_in_tray_on_close);
+    }
+
+    #[test]
+    fn grouped_cards_reticle_and_yaw_gauge_render_cleanly_at_min_width() {
+        let ctx = Context::default();
+        let pal = &ThemePalette::DARK;
+        theme::configure_theme(&ctx, pal);
+        let mut settings = Settings::default();
+        settings.theme_mode = ThemeMode::Dark;
+        let mut enrolled = Vec::new();
+        let output = ShieldOutput::CLEAR;
+        let faces = vec![
+            DetectedFace {
+                sample: sideeye_core::FaceSample::new(0.0, 0.0, 0.08),
+                box_norm: [0.3, 0.25, 0.25, 0.35],
+                kps_norm: [[0.38, 0.35]; 5],
+            },
+            DetectedFace {
+                sample: sideeye_core::FaceSample::new(0.0, 0.0, 0.005),
+                box_norm: [0.05, 0.1, 0.08, 0.08],
+                kps_norm: [[0.09, 0.14]; 5],
+            },
+        ];
+        let auth_tags = vec![
+            FaceAuthTag::Authorized {
+                label: "Face 1".to_string(),
+                score: 0.72,
+            },
+            FaceAuthTag::Unchecked,
+        ];
+        settings.authorized_faces_only = true;
+        enrolled.push(EnrolledFace {
+            id: 1,
+            label: "Face 1".to_string(),
+            embedding: vec![1.0, 0.0],
+            extra_embeddings: vec![],
+        });
+
+        let full = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(MIN_LOGICAL_WIDTH, 1400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(pal.bg_canvas).inner_margin(egui::Margin::same(12)))
+                    .show(ui, |ui| {
+                        let _ = draw_popover_ui_with_power(
+                            ui,
+                            pal,
+                            &mut settings,
+                            &output,
+                            &faces,
+                            &auth_tags,
+                            &mut enrolled,
+                            &EnrollmentProgress::default(),
+                            None,
+                            &CameraStatus::Active,
+                            false,
+                            None,
+                            None,
+                            &mut None,
+                            &UpdateUiState::default(),
+                            false,
+                        );
+                    });
+            },
+        );
+        for expected in [
+            "PROTECTION",
+            "BEHAVIOR",
+            "SENSITIVITY",
+            "SYSTEM",
+            "Appearance",
+            "Light",
+            "Dark",
+            "System",
+            "−60°",
+            "0°",
+            "+60°",
+            "Face 1 (0.72)",
+            "Passerby",
+            "Recenter",
+            "Pause",
+            "Reset Defaults",
+            "Quit",
+        ] {
+            assert!(
+                full.shapes.iter().any(|cs| find_label_y(&cs.shape, expected).is_some()),
+                "missing expected UI text: {expected}"
+            );
+        }
     }
 }

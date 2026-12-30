@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::ep::CPU;
@@ -5,6 +7,8 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
 use sideeye_core::FaceSample;
+
+use crate::camera::{yuv_to_rgb_pixel, PixelFormat, RawCameraFrame};
 
 static YUNET_ONNX: &[u8] = include_bytes!("../assets/yunet.onnx");
 static WHENET_ONNX: &[u8] = include_bytes!("../assets/whenet.onnx");
@@ -62,8 +66,22 @@ struct RawDetection {
     kps: [[f32; 2]; 5],
 }
 
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+fn shared_ort_env() -> Result<&'static Environment, String> {
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .with_name("sideeye")
+                .build()
+                .map_err(|e| format!("ort init failed: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
 pub struct FaceDetector {
-    _env: Environment,
+    env: &'static Environment,
     yunet: Session,
     whenet: Session,
     embedder: Option<Session>,
@@ -97,16 +115,13 @@ impl FaceDetector {
     }
 
     pub fn new() -> Result<Self, String> {
-        let env = ort::init()
-            .with_name("sideeye")
-            .build()
-            .map_err(|e| format!("ort init failed: {e}"))?;
+        let env = shared_ort_env()?;
 
-        let yunet = Self::build_cpu_session(&env, YUNET_ONNX)?;
-        let whenet = Self::build_cpu_session(&env, WHENET_ONNX)?;
+        let yunet = Self::build_cpu_session(env, YUNET_ONNX)?;
+        let whenet = Self::build_cpu_session(env, WHENET_ONNX)?;
 
         Ok(Self {
-            _env: env,
+            env,
             yunet,
             whenet,
             embedder: None,
@@ -129,7 +144,7 @@ impl FaceDetector {
     #[cfg(test)]
     fn ensure_embedder(&mut self) -> Result<&mut Session, String> {
         if self.embedder.is_none() {
-            self.embedder = Some(Self::build_cpu_session(&self._env, MOBILEFACENET_ONNX)?);
+            self.embedder = Some(Self::build_cpu_session(self.env, MOBILEFACENET_ONNX)?);
         }
         Ok(self.embedder.as_mut().expect("embedder initialized"))
     }
@@ -152,11 +167,67 @@ impl FaceDetector {
             kps_norm,
             &mut self.embed_tensor,
         );
+        self.run_embedder_on_tensor()
+    }
+
+    /// Aligns a face directly from a full-resolution native YUV/BGRA camera buffer to 112x112
+    /// without converting the entire frame to RGB first.
+    pub fn embed_face_from_raw(
+        &mut self,
+        raw: &RawCameraFrame,
+        kps_norm: &[[f32; 2]; 5],
+    ) -> Result<Vec<f32>, String> {
+        if raw.width == 0 || raw.height == 0 {
+            return Err("invalid raw frame dimensions for face embedding".to_string());
+        }
+        fill_aligned_face_112_from_raw(raw, kps_norm, &mut self.embed_tensor)?;
+        self.run_embedder_on_tensor()
+    }
+
+    /// Runs `whenet.onnx` on demand for a single face (used when an auth embedding fails
+    /// while pose was previously skipped by the idle center-gating shortcut).
+    pub fn estimate_pose_for_face(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        box_norm: [f32; 4],
+        kps_norm: &[[f32; 2]; 5],
+    ) -> Option<(f64, f64, f64)> {
+        if width == 0 || height == 0 || rgb.len() < (width as usize * height as usize * 3) {
+            return None;
+        }
+        let sw = width as f32;
+        let sh = height as f32;
+        let mut kps = [[0.0f32; 2]; 5];
+        for i in 0..5 {
+            kps[i] = [kps_norm[i][0] * sw, kps_norm[i][1] * sh];
+        }
+        let det = RawDetection {
+            x1: box_norm[0] * sw,
+            y1: box_norm[1] * sh,
+            x2: (box_norm[0] + box_norm[2]) * sw,
+            y2: (box_norm[1] + box_norm[3]) * sh,
+            score: 1.0,
+            kps,
+        };
+        run_whenet_pose(
+            &mut self.whenet,
+            &mut self.whenet_tensor,
+            rgb,
+            width as usize,
+            height as usize,
+            &det,
+        )
+        .ok()
+    }
+
+    fn run_embedder_on_tensor(&mut self) -> Result<Vec<f32>, String> {
         let embed_tensor_ref = &self.embed_tensor;
         let embedder = if let Some(ref mut s) = self.embedder {
             s
         } else {
-            self.embedder = Some(Self::build_cpu_session(&self._env, MOBILEFACENET_ONNX)?);
+            self.embedder = Some(Self::build_cpu_session(self.env, MOBILEFACENET_ONNX)?);
             self.embedder.as_mut().unwrap()
         };
         let input_ref1 = TensorRef::from_array_view(embed_tensor_ref)
@@ -423,6 +494,106 @@ pub fn should_run_primary_whenet(
                 || has_close_secondary
                 || horiz_ratio.abs() >= horiz_thresh
                 || vert_ratio.abs() >= PRIMARY_VERT_OFFSET_SKIP_RATIO))
+}
+
+/// Computes the in-plane head roll angle (degrees) directly from the two eye keypoints.
+pub fn kps_eye_roll_deg(kps_norm: &[[f32; 2]; 5], width: u32, height: u32) -> f64 {
+    let sw = width.max(1) as f64;
+    let sh = height.max(1) as f64;
+    let dx = (kps_norm[1][0] - kps_norm[0][0]) as f64 * sw;
+    let dy = (kps_norm[1][1] - kps_norm[0][1]) as f64 * sh;
+    if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+        return 0.0;
+    }
+    dy.atan2(dx).to_degrees()
+}
+
+/// Detects partial occlusion or landmark distortion (e.g. cup/bottle while drinking water,
+/// palm resting on chin, or heavily clipped lower face) using rotation-invariant 5-keypoint
+/// proportions so normal unobstructed faces still fail/pass recognition normally.
+pub fn is_face_occluded_or_distorted(
+    box_norm: [f32; 4],
+    kps_norm: &[[f32; 2]; 5],
+    width: u32,
+    height: u32,
+) -> bool {
+    let sw = width.max(1) as f64;
+    let sh = height.max(1) as f64;
+    let pt = |i: usize| -> [f64; 2] { [kps_norm[i][0] as f64 * sw, kps_norm[i][1] as f64 * sh] };
+    let re = pt(0);
+    let le = pt(1);
+    let nose = pt(2);
+    let rm = pt(3);
+    let lm = pt(4);
+
+    let edx = le[0] - re[0];
+    let edy = le[1] - re[1];
+    let eye_dist = edx.hypot(edy);
+    if eye_dist < 1e-3 {
+        return true;
+    }
+
+    // Require ~20px inter-ocular span normalized to 640px wide frames.
+    let eye_dist_640 = eye_dist * (640.0 / sw);
+    if eye_dist_640 < 20.0 {
+        return true;
+    }
+
+    // Face-local unit axes: right along eye line, down perpendicular to eye line.
+    let rx = edx / eye_dist;
+    let ry = edy / eye_dist;
+    let dx_axis = -ry;
+    let dy_axis = rx;
+
+    let eye_mid = [0.5 * (re[0] + le[0]), 0.5 * (re[1] + le[1])];
+    let mouth_mid = [0.5 * (rm[0] + lm[0]), 0.5 * (rm[1] + lm[1])];
+
+    let eye_to_mouth_v = (mouth_mid[0] - eye_mid[0]) * dx_axis + (mouth_mid[1] - eye_mid[1]) * dy_axis;
+    let eye_to_nose_v = (nose[0] - eye_mid[0]) * dx_axis + (nose[1] - eye_mid[1]) * dy_axis;
+    let nose_to_mouth_v = eye_to_mouth_v - eye_to_nose_v;
+
+    let eye_to_mouth_ratio = eye_to_mouth_v / eye_dist;
+    if !(0.55..=1.65).contains(&eye_to_mouth_ratio) {
+        return true;
+    }
+
+    let mdx = lm[0] - rm[0];
+    let mdy = lm[1] - rm[1];
+    let mouth_width = mdx.hypot(mdy);
+    let mouth_to_eye_ratio = mouth_width / eye_dist;
+    if !(0.42..=1.30).contains(&mouth_to_eye_ratio) {
+        return true;
+    }
+
+    let nose_to_mouth_ratio = nose_to_mouth_v / eye_to_mouth_v.max(1e-3);
+    let eye_to_nose_ratio = eye_to_nose_v / eye_to_mouth_v.max(1e-3);
+    if !(0.15..=0.78).contains(&nose_to_mouth_ratio) || eye_to_nose_ratio <= 0.08 {
+        return true;
+    }
+
+    // Eye line and mouth line should remain roughly parallel on an unobstructed face.
+    let dot = ((edx * mdx + edy * mdy) / (eye_dist * mouth_width.max(1e-3))).clamp(-1.0, 1.0);
+    let angle_diff_deg = dot.acos().to_degrees();
+    if angle_diff_deg > 22.0 {
+        return true;
+    }
+
+    // Tight frame-edge clipping obscures jaw/chin/side of face.
+    let [bx, by, bw, bh] = box_norm;
+    if by + bh > 0.99 || bx < 0.005 || bx + bw > 0.995 {
+        return true;
+    }
+
+    // Ignore box-aspect distortion when tilted because axis-aligned boxes naturally widen.
+    let eye_roll_deg = edy.atan2(edx).to_degrees().abs();
+    if eye_roll_deg < 20.0 {
+        let aspect = (bw as f64 * sw) / (bh as f64 * sh).max(1.0);
+        if !(0.52..=1.25).contains(&aspect) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Computes horizontal `(nose_x - eye_mid_x) / eye_distance` and vertical `((nose_y - eye_mid_y) / face_h) - 0.50`
@@ -1154,6 +1325,107 @@ fn fill_aligned_face_112(
     }
 }
 
+#[inline]
+fn sample_raw_rgb(data: &[u8], w: usize, h: usize, fmt: PixelFormat, x: usize, y: usize) -> [f32; 3] {
+    match fmt {
+        PixelFormat::Rgb32 => {
+            let i = (y * w + x) * 4;
+            [data[i + 2] as f32, data[i + 1] as f32, data[i] as f32]
+        }
+        PixelFormat::Yuy2 => {
+            let base = (y * w + (x & !1)) * 2;
+            let y_val = if (x & 1) == 0 { data[base] } else { data[base + 2] };
+            let p = yuv_to_rgb_pixel(y_val as i32, data[base + 1] as i32, data[base + 3] as i32);
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        }
+        PixelFormat::Nv12 => {
+            let y_size = w * h;
+            let y_val = data[y * w + x];
+            let uv_idx = y_size + (y / 2) * w + (x & !1);
+            let p = yuv_to_rgb_pixel(y_val as i32, data[uv_idx] as i32, data[uv_idx + 1] as i32);
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        }
+    }
+}
+
+fn fill_aligned_face_112_from_raw(
+    raw: &RawCameraFrame,
+    kps_norm: &[[f32; 2]; 5],
+    tensor: &mut Array4<f32>,
+) -> Result<(), String> {
+    let src_w = raw.width as usize;
+    let src_h = raw.height as usize;
+    let needed = match raw.format {
+        PixelFormat::Rgb32 => src_w.saturating_mul(src_h).saturating_mul(4),
+        PixelFormat::Yuy2 => src_w.saturating_mul(src_h).saturating_mul(2),
+        PixelFormat::Nv12 => src_w.saturating_mul(src_h) + (src_w.saturating_mul(src_h) / 2),
+    };
+    if src_w < 2 || src_h < 2 || raw.data.len() < needed {
+        return Err("raw frame buffer too small for aligned face crop".to_string());
+    }
+
+    let mut src_pts = [[0.0f64; 2]; 5];
+    for i in 0..5 {
+        src_pts[i] = [
+            kps_norm[i][0] as f64 * src_w as f64,
+            kps_norm[i][1] as f64 * src_h as f64,
+        ];
+    }
+
+    let [a, b, tx, ty] = similarity_transform_2d(&src_pts, &ARCFACE_DST_112);
+    let det = (a * a + b * b).max(1e-8);
+    let inv_a = a / det;
+    let inv_b = b / det;
+
+    let plane_len = EMBED_SIZE * EMBED_SIZE;
+    let slice = tensor
+        .as_slice_mut()
+        .ok_or_else(|| "embed tensor is not contiguous".to_string())?;
+    let (plane_r, rest) = slice.split_at_mut(plane_len);
+    let (plane_g, plane_b) = rest.split_at_mut(plane_len);
+
+    const INV_255: f32 = 1.0 / 255.0;
+    for dy in 0..EMBED_SIZE {
+        let vy = dy as f64 - ty;
+        let row_off = dy * EMBED_SIZE;
+        for dx in 0..EMBED_SIZE {
+            let ux = dx as f64 - tx;
+            let sx = inv_a * ux + inv_b * vy;
+            let sy = -inv_b * ux + inv_a * vy;
+            let out_idx = row_off + dx;
+
+            if sx < 0.0 || sy < 0.0 || sx >= (src_w - 1) as f64 || sy >= (src_h - 1) as f64 {
+                plane_r[out_idx] = 0.0;
+                plane_g[out_idx] = 0.0;
+                plane_b[out_idx] = 0.0;
+                continue;
+            }
+
+            let sx0 = sx.floor() as usize;
+            let sy0 = sy.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let fx = (sx - sx0 as f64) as f32;
+            let fy = (sy - sy0 as f64) as f32;
+
+            let p00 = sample_raw_rgb(&raw.data, src_w, src_h, raw.format, sx0, sy0);
+            let p01 = sample_raw_rgb(&raw.data, src_w, src_h, raw.format, sx1, sy0);
+            let p10 = sample_raw_rgb(&raw.data, src_w, src_h, raw.format, sx0, sy1);
+            let p11 = sample_raw_rgb(&raw.data, src_w, src_h, raw.format, sx1, sy1);
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w01 = fx * (1.0 - fy);
+            let w10 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            plane_r[out_idx] = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) * INV_255;
+            plane_g[out_idx] = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) * INV_255;
+            plane_b[out_idx] = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) * INV_255;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +1782,129 @@ mod tests {
         assert_eq!(t[[0, 1, 10, 20]], 10.0);
         assert_eq!(t[[0, 2, 10, 20]], 20.0);
         assert_eq!(t[[0, 0, 300, 100]], 0.0);
+    }
+
+    #[test]
+    fn raw_aligned_crop_matches_rgb_path_and_supports_yuv() {
+        let (w, h) = (64usize, 64usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x * 4).min(255) as u8;
+                let g = (y * 4).min(255) as u8;
+                let b = ((x + y) * 2).min(255) as u8;
+                let i3 = (y * w + x) * 3;
+                rgb[i3] = r;
+                rgb[i3 + 1] = g;
+                rgb[i3 + 2] = b;
+                let i4 = (y * w + x) * 4;
+                bgra[i4] = b;
+                bgra[i4 + 1] = g;
+                bgra[i4 + 2] = r;
+                bgra[i4 + 3] = 255;
+            }
+        }
+        let kps = [
+            [0.35f32, 0.35],
+            [0.65, 0.35],
+            [0.50, 0.52],
+            [0.38, 0.70],
+            [0.62, 0.70],
+        ];
+        let mut t_rgb = Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE));
+        let mut t_raw = Array4::<f32>::zeros((1, 3, EMBED_SIZE, EMBED_SIZE));
+        fill_aligned_face_112(&rgb, w, h, &kps, &mut t_rgb);
+        let raw_bgra = RawCameraFrame {
+            data: bgra,
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Rgb32,
+        };
+        fill_aligned_face_112_from_raw(&raw_bgra, &kps, &mut t_raw).expect("bgra crop");
+        for c in 0..3 {
+            for y in 0..EMBED_SIZE {
+                for x in 0..EMBED_SIZE {
+                    assert!(
+                        (t_rgb[[0, c, y, x]] - t_raw[[0, c, y, x]]).abs() < 1e-5,
+                        "mismatch at ({c},{y},{x})"
+                    );
+                }
+            }
+        }
+
+        let raw_nv12 = RawCameraFrame {
+            data: vec![128u8; w * h * 3 / 2],
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Nv12,
+        };
+        fill_aligned_face_112_from_raw(&raw_nv12, &kps, &mut t_raw).expect("nv12 crop");
+        let raw_yuy2 = RawCameraFrame {
+            data: vec![128u8; w * h * 2],
+            width: w as u32,
+            height: h as u32,
+            format: PixelFormat::Yuy2,
+        };
+        fill_aligned_face_112_from_raw(&raw_yuy2, &kps, &mut t_raw).expect("yuy2 crop");
+    }
+
+    #[test]
+    fn occlusion_and_eye_roll_helpers_distinguish_clean_from_covered_faces() {
+        let normal_box = [250.0 / 640.0, 150.0 / 480.0, 140.0 / 640.0, 180.0 / 480.0];
+        let normal_kps = [
+            [280.0 / 640.0, 200.0 / 480.0],
+            [360.0 / 640.0, 200.0 / 480.0],
+            [320.0 / 640.0, 240.0 / 480.0],
+            [295.0 / 640.0, 280.0 / 480.0],
+            [345.0 / 640.0, 280.0 / 480.0],
+        ];
+        assert!(kps_eye_roll_deg(&normal_kps, 640, 480).abs() < 0.5);
+        assert!(!is_face_occluded_or_distorted(normal_box, &normal_kps, 640, 480));
+
+        // Tilted unobstructed head (~28° roll) should NOT be marked occluded; roll helper catches it.
+        let angle = 28.0_f64.to_radians();
+        let (sa, ca) = angle.sin_cos();
+        let cx = 320.0_f64;
+        let cy = 240.0_f64;
+        let rot = |px: f64, py: f64| -> [f32; 2] {
+            let dx = px - cx;
+            let dy = py - cy;
+            [
+                ((cx + dx * ca - dy * sa) / 640.0) as f32,
+                ((cy + dx * sa + dy * ca) / 480.0) as f32,
+            ]
+        };
+        let tilted_kps = [
+            rot(280.0, 200.0),
+            rot(360.0, 200.0),
+            rot(320.0, 240.0),
+            rot(295.0, 280.0),
+            rot(345.0, 280.0),
+        ];
+        let tilted_box = [220.0 / 640.0, 140.0 / 480.0, 200.0 / 640.0, 200.0 / 480.0];
+        let roll = kps_eye_roll_deg(&tilted_kps, 640, 480);
+        assert!((roll - 28.0).abs() < 1.0, "expected ~28° roll, got {roll}");
+        assert!(!is_face_occluded_or_distorted(tilted_box, &tilted_kps, 640, 480));
+
+        // Drinking water / palm on chin warping mouth upward & tilted vs eye line -> occluded.
+        let cup_kps = [
+            [280.0 / 640.0, 200.0 / 480.0],
+            [360.0 / 640.0, 200.0 / 480.0],
+            [320.0 / 640.0, 240.0 / 480.0],
+            [305.0 / 640.0, 250.0 / 480.0],
+            [335.0 / 640.0, 246.0 / 480.0],
+        ];
+        assert!(is_face_occluded_or_distorted(normal_box, &cup_kps, 640, 480));
+
+        // Palm pulling one mouth corner severely off-level -> occluded.
+        let palm_kps = [
+            [280.0 / 640.0, 200.0 / 480.0],
+            [360.0 / 640.0, 200.0 / 480.0],
+            [320.0 / 640.0, 240.0 / 480.0],
+            [295.0 / 640.0, 265.0 / 480.0],
+            [345.0 / 640.0, 305.0 / 480.0],
+        ];
+        assert!(is_face_occluded_or_distorted(normal_box, &palm_kps, 640, 480));
     }
 }

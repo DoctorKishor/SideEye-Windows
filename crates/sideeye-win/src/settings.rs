@@ -10,6 +10,52 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+/// Reads Windows Personalization `AppsUseLightTheme` (`0` = Dark, non-zero/missing = Light).
+pub fn system_uses_light_theme() -> bool {
+    const PERSONALIZE_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let subkey = to_wide(PERSONALIZE_SUBKEY);
+    let value_name = to_wide("AppsUseLightTheme");
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let mut data: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            key,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            None,
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if res.is_ok() {
+            data != 0
+        } else {
+            true
+        }
+    }
+}
+
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "SideEye";
 
@@ -161,6 +207,8 @@ pub struct Settings {
     pub auto_battery_saver: bool,
     /// Hide to the system tray instead of exiting when clicking the window's Close (`X`) button.
     pub keep_in_tray_on_close: bool,
+    /// App appearance theme (`Light`, `Dark`, or follow Windows `System`).
+    pub theme_mode: ThemeMode,
     /// Silently check GitHub Releases for newer versions when SideEye opens.
     pub auto_check_updates: bool,
     /// Only allow faces matching an enrolled profile in `authorized_faces.json`.
@@ -197,9 +245,10 @@ impl Default for Settings {
             keep_window_clear: true,
             auto_battery_saver: true,
             keep_in_tray_on_close: true,
+            theme_mode: ThemeMode::System,
             auto_check_updates: true,
             authorized_faces_only: false,
-            face_similarity_threshold: 0.42,
+            face_similarity_threshold: 0.36,
             intruder_min_area: 0.018,
             intruder_max_gaze_deg: 32.0,
             intruder_confirm_secs: 0.8,
@@ -476,8 +525,14 @@ mod tests {
         assert!(s.multi_monitor);
         assert!(!s.start_with_windows);
         assert!(s.keep_in_tray_on_close);
+        assert_eq!(s.theme_mode, ThemeMode::System);
+        let mut dark = s.clone();
+        dark.theme_mode = ThemeMode::Dark;
+        let json = serde_json::to_string(&dark).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.theme_mode, ThemeMode::Dark);
         assert!(!s.authorized_faces_only);
-        assert_eq!(s.face_similarity_threshold, 0.42);
+        assert_eq!(s.face_similarity_threshold, 0.36);
         assert_eq!(s.intruder_min_area, 0.018);
         assert_eq!(s.intruder_max_gaze_deg, 32.0);
         assert_eq!(s.intruder_confirm_secs, 0.8);

@@ -56,12 +56,28 @@ pub enum CameraStatus {
     Unavailable(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb32,
+    Nv12,
+    Yuy2,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawCameraFrame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+}
+
 #[derive(Debug, Clone)]
 pub struct CameraFrame {
     pub rgb: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub time_secs: f64,
+    pub raw: Option<RawCameraFrame>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,10 +110,12 @@ pub struct CameraCapture {
     cadence: Arc<AtomicU8>,
     battery_saver: Arc<AtomicBool>,
     subsample_half: Arc<AtomicBool>,
+    capture_raw: Arc<AtomicBool>,
     stop_flag: Option<Arc<AtomicBool>>,
     thread: Option<JoinHandle<()>>,
     tx: SyncSender<CameraEvent>,
     buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    raw_buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     start_instant: Instant,
 }
 
@@ -110,10 +128,12 @@ impl CameraCapture {
                 cadence: Arc::new(AtomicU8::new(CameraCadence::Fast as u8)),
                 battery_saver: Arc::new(AtomicBool::new(false)),
                 subsample_half: Arc::new(AtomicBool::new(false)),
+                capture_raw: Arc::new(AtomicBool::new(false)),
                 stop_flag: None,
                 thread: None,
                 tx,
                 buffer_pool: Arc::new(Mutex::new(Vec::with_capacity(3))),
+                raw_buffer_pool: Arc::new(Mutex::new(Vec::with_capacity(1))),
                 start_instant,
             },
             rx,
@@ -132,8 +152,22 @@ impl CameraCapture {
         self.subsample_half.store(enabled, Ordering::Relaxed);
     }
 
+    pub fn set_capture_raw(&self, enabled: bool) {
+        let prev = self.capture_raw.swap(enabled, Ordering::Relaxed);
+        if prev && !enabled {
+            if let Ok(mut p) = self.raw_buffer_pool.try_lock() {
+                p.clear();
+                p.shrink_to_fit();
+            }
+        }
+    }
+
     pub fn buffer_pool(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
         Arc::clone(&self.buffer_pool)
+    }
+
+    pub fn raw_buffer_pool(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        Arc::clone(&self.raw_buffer_pool)
     }
 
     pub fn cadence_flag(&self) -> Arc<AtomicU8> {
@@ -153,8 +187,10 @@ impl CameraCapture {
         let cadence_clone = Arc::clone(&self.cadence);
         let battery_clone = Arc::clone(&self.battery_saver);
         let half_clone = Arc::clone(&self.subsample_half);
+        let raw_clone = Arc::clone(&self.capture_raw);
         let tx = self.tx.clone();
         let pool_clone = Arc::clone(&self.buffer_pool);
+        let raw_pool_clone = Arc::clone(&self.raw_buffer_pool);
         let start_instant = self.start_instant;
 
         let handle = thread::Builder::new()
@@ -165,8 +201,10 @@ impl CameraCapture {
                     cadence_clone,
                     battery_clone,
                     half_clone,
+                    raw_clone,
                     tx,
                     pool_clone,
+                    raw_pool_clone,
                     start_instant,
                 );
             })
@@ -202,13 +240,6 @@ impl Drop for CameraCapture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PixelFormat {
-    Rgb32,
-    Nv12,
-    Yuy2,
-}
-
 #[cfg(test)]
 const PREFERRED_PIXEL_FORMATS: [PixelFormat; 3] = [
     PixelFormat::Nv12,
@@ -224,13 +255,16 @@ fn unpack_u32_pair(val: u64) -> (u32, u32) {
     ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     stop_flag: Arc<AtomicBool>,
     cadence: Arc<AtomicU8>,
     battery_saver: Arc<AtomicBool>,
     subsample_half: Arc<AtomicBool>,
+    capture_raw: Arc<AtomicBool>,
     tx: SyncSender<CameraEvent>,
     buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    raw_buffer_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     start_instant: Instant,
 ) {
     unsafe {
@@ -251,8 +285,10 @@ fn capture_loop(
             &cadence,
             &battery_saver,
             &subsample_half,
+            &capture_raw,
             &tx,
             &buffer_pool,
+            &raw_buffer_pool,
             start_instant,
         );
         if let Err(msg) = result {
@@ -266,13 +302,16 @@ fn capture_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_reader_session(
     stop_flag: &AtomicBool,
     cadence: &AtomicU8,
     battery_saver: &AtomicBool,
     subsample_half: &AtomicBool,
+    capture_raw: &AtomicBool,
     tx: &SyncSender<CameraEvent>,
     buffer_pool: &Mutex<Vec<Vec<u8>>>,
+    raw_buffer_pool: &Mutex<Vec<Vec<u8>>>,
     start_instant: Instant,
 ) -> Result<(), String> {
     let mut attrs = None;
@@ -350,23 +389,42 @@ unsafe fn run_reader_session(
         last_analysed = now;
 
         let half_res = subsample_half.load(Ordering::Relaxed);
+        let want_raw = half_res && capture_raw.load(Ordering::Relaxed);
         let mut rgb = buffer_pool
             .try_lock()
             .ok()
             .and_then(|mut p| p.pop())
             .unwrap_or_default();
         if let Ok(buffer) = sample.ConvertToContiguousBuffer() {
-            if let Some((out_w, out_h)) = extract_rgb_into(&buffer, width, height, pix_fmt, half_res, &mut rgb) {
+            let mut raw_buf = if want_raw {
+                raw_buffer_pool
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut p| p.pop())
+            } else {
+                None
+            };
+            if let Some((out_w, out_h, raw)) = extract_rgb_and_optional_raw(
+                &buffer,
+                width,
+                height,
+                pix_fmt,
+                half_res,
+                &mut rgb,
+                want_raw,
+                &mut raw_buf,
+            ) {
                 if tx
                     .try_send(CameraEvent::Frame(CameraFrame {
                         rgb,
                         width: out_w,
                         height: out_h,
                         time_secs: now,
+                        raw,
                     }))
                     .is_err()
                 {
-                    // Dropped due to backpressure; buffer automatically dropped cleanly.
+                    // Dropped due to backpressure; buffers automatically dropped cleanly.
                 }
             }
         }
@@ -474,14 +532,26 @@ unsafe fn configure_reader_format(reader: &IMFSourceReader) -> Result<(u32, u32,
     Ok((w.max(1), h.max(1), fmt))
 }
 
-unsafe fn extract_rgb_into(
+fn raw_frame_byte_len(width: usize, height: usize, fmt: PixelFormat) -> Option<usize> {
+    let pixels = width.checked_mul(height)?;
+    match fmt {
+        PixelFormat::Rgb32 => pixels.checked_mul(4),
+        PixelFormat::Yuy2 => pixels.checked_mul(2),
+        PixelFormat::Nv12 => pixels.checked_add(pixels / 2),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn extract_rgb_and_optional_raw(
     buffer: &IMFMediaBuffer,
     width: u32,
     height: u32,
     fmt: PixelFormat,
     half_res: bool,
     out: &mut Vec<u8>,
-) -> Option<(u32, u32)> {
+    want_raw: bool,
+    raw_slot: &mut Option<Vec<u8>>,
+) -> Option<(u32, u32, Option<RawCameraFrame>)> {
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut current_len = 0u32;
     if buffer.Lock(&mut ptr, None, Some(&mut current_len)).is_err() || ptr.is_null() {
@@ -493,8 +563,29 @@ unsafe fn extract_rgb_into(
         PixelFormat::Yuy2 => yuy2_to_rgb_into(slice, width as usize, height as usize, half_res, out),
         PixelFormat::Nv12 => nv12_to_rgb_into(slice, width as usize, height as usize, half_res, out),
     };
+    let raw = if want_raw && dims.is_some() {
+        if let Some(needed) = raw_frame_byte_len(width as usize, height as usize, fmt) {
+            if slice.len() >= needed {
+                let mut data = raw_slot.take().unwrap_or_default();
+                data.resize(needed, 0);
+                data.copy_from_slice(&slice[..needed]);
+                Some(RawCameraFrame {
+                    data,
+                    width,
+                    height,
+                    format: fmt,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let _ = buffer.Unlock();
-    dims
+    dims.map(|(w, h)| (w, h, raw))
 }
 
 pub fn bgra_to_rgb_into(
@@ -544,7 +635,7 @@ fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-fn yuv_to_rgb_pixel(y: i32, u: i32, v: i32) -> [u8; 3] {
+pub(crate) fn yuv_to_rgb_pixel(y: i32, u: i32, v: i32) -> [u8; 3] {
     let c = (y - 16).max(0);
     let d = u - 128;
     let e = v - 128;
